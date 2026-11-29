@@ -4052,7 +4052,7 @@ app.get('/api/me', authenticateToken, async (req, res) => {
         userObj.personalFreePlay = await isPersonalFreePlayUser(user);
         userObj.freePlay = DEV_FREE_PLAY || userObj.personalFreePlay;
         userObj.isAdmin = isAdminUserRecord(user);
-        if (externalGames.policy.enabled && externalGames.policy.allow(String(user._id), userObj.isAdmin)) userObj.externalGamesAccess = true;
+        if (await externalGames.hasAccess(String(user._id), userObj.isAdmin).catch(() => false)) userObj.externalGamesAccess = true;
         const affiliateStatus = await getAffiliateStatus(user);
         userObj.affiliateActive = affiliateStatus.active;
         userObj.affiliateRewardsAvailable = affiliateStatus.hasRewards;

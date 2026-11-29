@@ -32,7 +32,6 @@ test('policy denies by default and public flag cannot override private access', 
     assert.equal(policy.realStakes, false);
     const adminOnly = getExternalPolicy({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
     assert.equal(adminOnly.allow(B, false), false);
-    assert.equal(adminOnly.matchmaking, false);
     assert.equal(parseBattleRule('{"modeId":72000194}'), null);
     assert.equal(parseBattleRule(JSON.stringify({ ...rule, type: 'ladder' })), null);
 });
@@ -109,7 +108,8 @@ test('provider rejects invalid proof, scopes, schema errors and backs off on rat
 });
 
 const users = { [A]: 'admin', [B]: 'tester', [C]: 'ordinary' };
-const User = { findById: id => ({ select: () => ({ lean: async () => users[id] ? { _id: id, username: users[id] } : null }) }) };
+const User = { findById: id => ({ select: () => ({ lean: async () => users[id] ? { _id: id, username: users[id] } : null }) }),
+    findOne: ({ username }) => User.findById(Object.keys(users).find(id => users[id] === username)) };
 const isAdmin = user => user.username === 'admin';
 const authenticateToken = (req, res, next) => { req.user = { id: req.headers.authorization?.split(' ')[1] }; next(); };
 const limiter = () => (_req, _res, next) => next();
@@ -125,51 +125,43 @@ async function withHttp(service, run) {
 }
 
 test('direct API denies guests, ordinary users, tester admin calls and stake requests before touching the DB', async () => {
-    const service = createExternalGames({ User, isAdmin, env, connection: { get readyState() { throw Error('unexpected db access'); } } });
+    const service = createExternalGames({ User, isAdmin, env, connection: { readyState: 1, db: { collection: name => {
+        assert.equal(name, 'external_game_access'); return { findOne: async () => null };
+    } } } });
     await withHttp(service, async call => {
         for (const id of [null, C]) for (const [path, method] of [['/state', 'GET'], ['/profile', 'POST'], ['/link', 'POST'], ['/queue', 'POST'], ['/matches/any/ready', 'POST'], ['/admin', 'GET']]) {
             assert.equal((await call(id, path, method)).status, 404);
         }
         assert.equal((await call(B, '/admin')).status, 404);
         assert.equal((await call(B, '/admin/pause', 'POST', { paused: true })).status, 404);
-        assert.equal((await call(B, '/practice', 'POST', { opponentTag: a })).status, 404);
+        assert.equal((await call(B, '/admin/access', 'POST', { username: 'ordinary', active: true })).status, 404);
         assert.equal((await call(A, '/queue', 'POST', { entry: 'sol', amount: 2 })).status, 403);
     });
 });
 
-test('single-admin practice opens a free match without an Arenifi account or seat for the opponent', async () => {
-    const link = { _id: A, active: true, verifiedAt: new Date(dates.start), profile: { tag: a, name: 'Admin', trophies: 1000 } };
+test('admin grants and revokes access without giving the tester admin privileges', async () => {
     const settings = { paused: false };
-    let matchDoc, seat;
-    const empty = () => ({ sort: () => ({ limit: () => ({ toArray: async () => [] }) }) });
+    const grants = new Map(), events = [];
     const collections = {
-        external_game_links: { findOne: async () => link },
-        external_game_seats: { findOne: async () => seat, insertOne: async document => { seat = document; } },
+        external_game_seats: { findOne: async () => null, deleteOne: async () => {} },
         external_game_control: { updateOne: async () => {}, findOne: async () => settings, findOneAndUpdate: async () => settings },
-        external_game_matches: { findOne: async () => matchDoc, insertOne: async document => { matchDoc = document; }, find: empty, aggregate: () => ({ toArray: async () => [] }) },
-        external_game_audit: {},
+        external_game_access: { findOne: async ({ _id }) => grants.get(_id), countDocuments: async () => grants.size,
+            updateOne: async ({ _id }, { $set }) => grants.set(_id, $set) },
+        external_game_audit: { insertOne: async event => events.push(event) },
     };
     const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
     const connection = { db, readyState: 1, getClient: () => ({ withSession: fn => fn({ withTransaction: work => work() }) }) };
-    const provider = createClashRoyaleAdapter({ apiKey: 'fixture', tokenVerification: true, fetchImpl: async () => json({ tag: b, name: 'Opponent', trophies: 1000 }) });
-    await withHttp(createExternalGames({ User, isAdmin, env: { ...env, EXTERNAL_GAMES_TESTER_IDS: '' }, adapter: provider, connection, clock: () => dates.start }), async call => {
-        assert.equal((await call(B, '/state')).status, 404);
-        assert.equal((await call(A, '/queue', 'POST', { entry: 'free' })).status, 409);
-        assert.equal((await call(A, '/practice', 'POST', { opponentTag: a })).status, 409);
-        settings.paused = true;
-        assert.equal((await call(A, '/practice', 'POST', { opponentTag: b })).status, 409);
-        settings.paused = false;
-        const response = await call(A, '/practice', 'POST', { opponentTag: b });
-        assert.equal(response.status, 200);
-        const { match, matchmaking, realStakes } = await response.json();
-        assert.equal(match.practice, true);
-        assert.equal(match.state, 'baseline');
-        assert.equal(matchmaking, false);
-        assert.equal(realStakes, false);
-        assert.equal(matchDoc.entry, 'free');
-        assert.equal(match.players[1].id, 'external-opponent');
-        assert.deepEqual(seat, { _id: A, state: 'matched', matchId: match.id });
-        assert.equal((await call(A, '/practice', 'POST', { opponentTag: b })).status, 409);
+    const service = createExternalGames({ User, isAdmin, env: { ...env, EXTERNAL_GAMES_TESTER_IDS: '' }, connection, clock: () => dates.start });
+    await withHttp(service, async call => {
+        assert.equal(await service.hasAccess(B, false), false);
+        assert.equal((await call(B, '/admin/access', 'POST', { username: 'tester', active: true })).status, 404);
+        assert.equal((await call(A, '/admin/access', 'POST', { username: 'tester', active: true })).status, 200);
+        assert.equal(await service.hasAccess(B, false), true);
+        assert.equal((await service.identity(B)).admin, false);
+        assert.equal((await call(B, '/admin/access')).status, 404);
+        assert.equal((await call(A, '/admin/access', 'POST', { userId: B, active: false })).status, 200);
+        assert.equal(await service.hasAccess(B, false), false);
+        assert.deepEqual(events.map(evt => evt.event), ['tester_approved', 'tester_revoked']);
     });
 });
 
@@ -191,9 +183,11 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
     const build = (settings = env) => createExternalGames({ connection, User, isAdmin, env: settings, clock: () => now, adapter: provider });
     const state = async (call, id) => (await call(id, '/state')).json();
     try {
-        const service = build();
+        const service = build({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
         await withHttp(service, async call => {
             const link = (id, tag, token = 'validtoken') => call(id, '/link', 'POST', { tag, token });
+            assert.equal((await link(B, b)).status, 404);
+            assert.equal((await call(A, '/admin/access', 'POST', { username: 'tester', active: true })).status, 200);
             assert.equal((await link(A, a, 'badtoken')).status, 422);
             assert.equal((await link(A, a)).status, 200);
             assert.equal((await link(B, a)).status, 409);
@@ -202,6 +196,13 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             for (const response of await Promise.all([queue(A), queue(A), queue(B), queue(B)])) assert.equal(response.status, 200);
             const [left, right] = await Promise.all([state(call, A), state(call, B)]);
             assert.equal(left.match.id, right.match.id);
+            const room = `/state?room=${left.match.id}`;
+            assert.equal((await (await call(B, room)).json()).match.id, left.match.id);
+            assert.equal((await call(C, room)).status, 404);
+            assert.equal((await call(A, '/admin/access', 'POST', { username: 'ordinary', active: true })).status, 200);
+            assert.equal((await call(C, room)).status, 404); // approved but not a participant
+            assert.equal((await call(C, `/matches/${left.match.id}/ready`, 'POST', { accept: true })).status, 404);
+            assert.equal((await call(A, '/admin/access', 'POST', { userId: B, active: false })).status, 409);
             assert.equal(await db.collection('external_game_matches').countDocuments(), 1);
             assert.equal((await link(A, a)).status, 409);
             const ready = `/matches/${left.match.id}/ready`;
@@ -220,6 +221,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             const after = await state(call, A);
             assert.equal(after.stats.wins, 1);
             assert.equal(after.match, null);
+            assert.equal((await (await call(B, room)).json()).match.state, 'completed');
             assert.equal((await state(call, B)).stats.losses, 1);
             const { _id, ...completed } = await db.collection('external_game_matches').findOne({ state: 'completed' });
             await assert.rejects(db.collection('external_game_matches').insertOne({ ...completed, _id: 'replay-test' }), { code: 11000 });
@@ -250,30 +252,8 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             assert.equal(disputed.history.find(row => row.id === next.id).state, 'disputed');
             assert.equal(disputed.stats.wins, 1);
             assert.equal(disputed.match, null);
-        });
-        await withHttp(build({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' }), async call => {
-            assert.equal((await call(B, '/state')).status, 404);
-            assert.equal((await call(A, '/queue', 'POST', { entry: 'free' })).status, 409);
-            assert.equal((await call(A, '/practice', 'POST', { opponentTag: a })).status, 409);
-            const res = await call(A, '/practice', 'POST', { opponentTag: b });
-            assert.equal(res.status, 200);
-            const created = (await res.json()).match;
-            assert.equal(created.practice, true);
-            assert.equal(created.state, 'baseline');
-            assert.equal(created.players[1].id, 'external-opponent');
-            assert.equal(await db.collection('external_game_seats').countDocuments(), 1);
-            assert.equal((await call(A, '/practice', 'POST', { opponentTag: b })).status, 409);
-            const worker = build({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
-            await worker.tick();
-            assert.equal((await state(call, A)).match.state, 'battle');
-            now += 60_000;
-            const timestamp = new Date(now).toISOString().replace(/-|:/g, '');
-            logs = { [a]: [battle({ battleTime: timestamp })], [b]: [reverse({ battleTime: timestamp })] };
-            now += 14 * 60_000;
-            await worker.tick();
-            const result = (await state(call, A)).history.find(row => row.id === created.id);
-            assert.equal(result.state, 'completed');
-            assert.equal(result.result.winnerId, A);
+            assert.equal((await call(A, '/admin/access', 'POST', { userId: B, active: false })).status, 200);
+            assert.equal((await call(B, room)).status, 404);
         });
     } finally { await db.dropDatabase(); await client.close(); }
 });

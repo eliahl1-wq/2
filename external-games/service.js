@@ -10,6 +10,7 @@ const TRANSITIONS = {
 const blocked = () => externalError(404, 'Not found.');
 const conflict = message => externalError(409, message);
 const idPattern = /^[a-f0-9]{24}$/i;
+const roomPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const bool = value => value === 'true';
 
 export function getExternalPolicy(env = process.env) {
@@ -20,7 +21,6 @@ export function getExternalPolicy(env = process.env) {
             && (env.EXTERNAL_GAMES_ADMIN_ONLY == null || bool(env.EXTERNAL_GAMES_ADMIN_ONLY)),
         realStakesRequested: bool(env.CLASH_ROYALE_REAL_STAKES_ENABLED),
         realStakes: false,
-        matchmaking: testers.size > 0,
         allow: (id, admin) => admin || testers.has(String(id).toLowerCase()),
         rule: parseBattleRule(env.CLASH_ROYALE_TRIPLE_DRAFT_RULE),
     };
@@ -55,6 +55,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const matches = db.collection('external_game_matches');
             const control = db.collection('external_game_control');
             const audit = db.collection('external_game_audit');
+            const access = db.collection('external_game_access');
             await Promise.all([
                 links.createIndex({ 'profile.tag': 1 }, { unique: true }),
                 seats.createIndex({ state: 1, joinedAt: 1 }),
@@ -62,9 +63,10 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 matches.createIndex({ state: 1, nextCheck: 1 }),
                 matches.createIndex({ 'players.id': 1, createdAt: -1 }),
                 audit.createIndex({ at: -1 }),
+                access.createIndex({ active: 1, changedAt: -1 }),
                 control.updateOne({ _id: 'control' }, { $setOnInsert: { paused: false, revision: 0 } }, { upsert: true }),
             ]);
-            return { links, seats, matches, control, audit };
+            return { links, seats, matches, control, audit, access };
         })().catch(error => { initialized = null; throw error; });
         return initialized;
     }
@@ -79,16 +81,24 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }, { readPreference: 'primary', readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }));
     }
 
-    async function identity(id) {
+    async function hasAccess(id, admin, opt) {
+        if (!policy.enabled || !idPattern.test(String(id))) return false;
+        if (admin) return true;
+        if (connection.readyState !== 1) return false;
+        const grant = await connection.db.collection('external_game_access').findOne({ _id: String(id) }, { ...opt, projection: { active: 1 }, maxTimeMS: 1500 });
+        return grant ? grant.active === true : policy.allow(id, false);
+    }
+
+    async function identity(id, opt) {
         if (!policy.enabled || !idPattern.test(String(id))) return null;
         const user = await User.findById(id).select('username').lean();
-        if (!user || !policy.allow(id, isAdmin(user))) return null;
+        if (!user || !await hasAccess(String(user._id), isAdmin(user), opt)) return null;
         return { id: String(user._id), username: user.username, admin: isAdmin(user) };
     }
 
     async function eligiblePlayers(players, db, opt) {
         for (const player of players) {
-            const actor = await identity(player.id);
+            const actor = await identity(player.id, opt);
             const link = await db.links.findOne({ _id: player.id, active: true, 'profile.tag': player.tag }, opt);
             if (!actor || !link || +link.verifiedAt < clock() - 30 * 24 * 60 * MIN) return false;
         }
@@ -110,7 +120,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     }
 
     async function pair(db, opt, settings, now) {
-        if (settings.paused || !policy.matchmaking || !policy.rule || !provider.health().configured || !provider.health().tokenVerification) return;
+        if (settings.paused || !policy.rule || !provider.health().configured || !provider.health().tokenVerification) return;
         // Keep this private preview below the provider polling budget.
         if (await db.matches.countDocuments({ state: { $in: LIVE } }, { ...opt, limit: 6 }) >= 6) return;
         const queued = await db.seats.find({ state: 'queued', expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
@@ -132,15 +142,18 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         await db.seats.updateMany({ _id: { $in: players.map(p => p.id) } }, { $set: { state: 'matched', matchId } }, opt);
     }
 
-    async function snapshot(actor) {
+    async function snapshot(actor, roomId) {
+        if (roomId != null && (typeof roomId !== 'string' || !roomPattern.test(roomId))) throw blocked();
         const db = await prepare();
         const participant = { 'players.id': actor.id };
-        const [link, seat, history, settings, stats] = await Promise.all([
+        const [link, seat, history, settings, stats, requestedRoom] = await Promise.all([
             db.links.findOne({ _id: actor.id }), db.seats.findOne({ _id: actor.id }),
             db.matches.find({ ...participant, state: { $nin: LIVE } }).sort({ createdAt: -1 }).limit(30).toArray(),
             db.control.findOne({ _id: 'control' }),
             db.matches.aggregate([{ $match: { ...participant, state: 'completed' } }, { $group: { _id: '$result.winnerId', count: { $sum: 1 } } }]).toArray(),
+            roomId ? db.matches.findOne({ ...participant, _id: roomId }) : null,
         ]);
+        if (roomId && !requestedRoom) throw blocked();
         const match = seat?.matchId ? await db.matches.findOne({ ...participant, _id: seat.matchId }) : null;
         const wins = stats.find(row => row._id === actor.id)?.count || 0;
         const draws = stats.find(row => row._id === null)?.count || 0;
@@ -148,10 +161,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const health = provider.health();
         return { self: actor.id, admin: actor.admin, profile: link?.active ? { ...link.profile, verifiedAt: link.verifiedAt } : null,
             canQueue: !settings.paused && !!policy.rule && health.configured && health.tokenVerification,
-            matchmaking: policy.matchmaking,
             paused: settings.paused, ruleReady: !!policy.rule, configured: health.configured, tokenVerification: health.tokenVerification,
             realStakes: false, queue: seat?.state === 'queued' ? { joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
-            match: publicMatch(match), history: history.map(publicMatch), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
+            match: publicMatch(requestedRoom || match), serverNow: new Date(clock()), history: history.map(publicMatch), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
     async function linkAccount(actor, tag, token) {
@@ -163,6 +175,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const profile = await provider.profile(tag, { fresh: true });
         try {
             return await transaction(async (db, opt) => {
+                if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
                 if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before changing account verification.');
                 const latest = await db.links.findOne({ _id: actor.id }, opt);
                 if (latest && latest.profile.tag !== tag) throw conflict('This Arenifi account already has a permanent player tag.');
@@ -179,7 +192,6 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
 
     async function enqueue(actor, entry) {
         if (entry !== 'free') throw externalError(403, 'SOL battles are not available.');
-        if (!policy.matchmaking) throw conflict('Use private practice when only the admin has access.');
         await transaction(async (db, opt, settings) => {
             if (settings.paused || !policy.rule || !provider.health().configured || !provider.health().tokenVerification) throw externalError(503, 'Private Triple Draft matchmaking is not enabled.');
             if (await db.seats.findOne({ _id: actor.id }, opt)) return;
@@ -191,33 +203,11 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         });
     }
 
-    async function startPractice(actor, tag) {
-        if (!actor.admin) throw blocked();
-        if (!policy.rule || !provider.health().configured || !provider.health().tokenVerification) throw externalError(503, 'Private Triple Draft is not configured.');
-        const db = await prepare();
-        const ownLink = await db.links.findOne({ _id: actor.id, active: true });
-        if (!ownLink) throw conflict('Verify your Clash Royale account first.');
-        if (ownLink.profile.tag === tag) throw conflict('Your opponent must use a different Clash Royale account.');
-        const opponent = await provider.profile(tag);
-        await transaction(async (db, opt, settings) => {
-            if (settings.paused) throw conflict('Private matches are paused.');
-            if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('You already have an active match or queue entry.');
-            if (!await eligiblePlayers([{ id: actor.id, tag: ownLink.profile.tag }], db, opt)) throw conflict('Reverify your Clash Royale account first.');
-            const overlapping = await db.matches.findOne({ state: { $in: LIVE }, 'players.tag': { $in: [ownLink.profile.tag, tag] } }, opt);
-            if (overlapping) throw conflict('One of these players is already in an active match.');
-            const now = new Date(clock()), matchId = randomUUID();
-            await db.matches.insertOne({ _id: matchId, provider: provider.id, mode: provider.mode, entry: 'free', practice: true,
-                state: 'baseline', players: [{ id: actor.id, ...ownLink.profile }, { id: 'external-opponent', ...opponent }],
-                ready: [actor.id], hostId: actor.id, rule: policy.rule, createdAt: now, updatedAt: now, deadline: new Date(+now + MIN),
-                nextCheck: now, attempts: 0, audit: [{ state: 'baseline', at: now, reason: 'admin_private_practice' }] }, opt);
-            await db.seats.insertOne({ _id: actor.id, state: 'matched', matchId }, opt);
-        });
-    }
-
     async function respond(actor, matchId, accept) {
         await transaction(async (db, opt, settings) => {
             const match = await db.matches.findOne({ _id: matchId, 'players.id': actor.id }, opt);
             if (!match) throw blocked();
+            if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
             if (match.state !== 'ready') throw conflict('The ready check has already ended.');
             if (+match.deadline <= clock()) return finish(db, opt, match, 'expired', 'ready_timeout');
             if (!accept || settings.paused) return finish(db, opt, match, 'cancelled', settings.paused ? 'matchmaking_paused' : 'declined');
@@ -322,29 +312,56 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 try { return res.json(await run(req, req.externalActor)); }
                 catch (error) { return res.status(error.status || 503).json({ code: typeof error.code === 'string' ? error.code : 'EXTERNAL_GAMES_UNAVAILABLE', message: error.status ? error.message : 'Private matchmaking is temporarily unavailable.' }); }
             });
-        route('get', '/state', (_req, actor) => snapshot(actor), { limit: 180 });
+        route('get', '/state', (req, actor) => snapshot(actor, req.query.room), { limit: 180 });
         route('post', '/profile', req => provider.profile(normalizeTag(req.body?.tag)), { limit: 12 });
         route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag), req.body?.token), { limit: 6 });
         route('post', '/unlink', (_req, actor) => transaction(async (db, opt) => {
+            if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
             if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before disconnecting.');
             const result = await db.links.updateOne({ _id: actor.id, active: true }, { $set: { active: false } }, opt);
             if (result.modifiedCount) await auditEvent(db, opt, actor.id, 'unlinked');
             return { ok: true };
         }), { limit: 6 });
         route('post', '/queue', async (req, actor) => { await enqueue(actor, req.body?.entry); return snapshot(actor); }, { limit: 12 });
-        route('post', '/practice', async (req, actor) => {
-            await startPractice(actor, normalizeTag(req.body?.opponentTag));
-            return snapshot(actor);
-        }, { admin: true, limit: 8 });
         route('delete', '/queue', async (_req, actor) => {
-            await transaction((db, opt) => db.seats.deleteOne({ _id: actor.id, state: 'queued' }, opt));
+            await transaction(async (db, opt) => {
+                if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
+                return db.seats.deleteOne({ _id: actor.id, state: 'queued' }, opt);
+            });
             return snapshot(actor);
         }, { limit: 12 });
         route('post', '/matches/:matchId/ready', async (req, actor) => {
+            if (!roomPattern.test(req.params.matchId)) throw blocked();
             if (typeof req.body?.accept !== 'boolean') throw externalError(400, 'Choose accept or decline.');
             await respond(actor, req.params.matchId, req.body.accept);
             return snapshot(actor);
         }, { limit: 20 });
+        route('get', '/admin/access', async () => {
+            const db = await prepare();
+            return db.access.find({ active: true }).sort({ changedAt: -1 }).limit(50).toArray();
+        }, { admin: true, limit: 20 });
+        route('post', '/admin/access', async (req, actor) => {
+            const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+            const { active, userId } = req.body || {};
+            if (typeof active !== 'boolean' || (active ? !username || username.length > 80 : typeof userId !== 'string' || !idPattern.test(userId))) {
+                throw externalError(400, active ? 'Enter the exact Arenifi username.' : 'Select a valid tester.');
+            }
+            const user = await (active ? User.findOne({ username }) : User.findById(userId)).select('username').lean();
+            if (!user) throw externalError(404, 'Arenifi account not found.');
+            if (isAdmin(user)) throw conflict('The platform admin already has access.');
+            const id = String(user._id);
+            return transaction(async (db, opt) => {
+                const seat = await db.seats.findOne({ _id: id }, opt);
+                if (!active && seat?.matchId) throw conflict('Wait until this player’s active match has finished.');
+                const existing = await db.access.findOne({ _id: id }, opt);
+                if (active && !existing?.active && await db.access.countDocuments({ active: true }, { ...opt, limit: 50 }) >= 50) throw conflict('The private tester list is full.');
+                const changedAt = new Date(clock());
+                await db.access.updateOne({ _id: id }, { $set: { username: user.username, active, changedAt } }, { ...opt, upsert: true });
+                if (!active) await db.seats.deleteOne({ _id: id, state: 'queued' }, opt);
+                await auditEvent(db, opt, actor.id, active ? 'tester_approved' : 'tester_revoked', { targetId: id });
+                return { username: user.username, active };
+            });
+        }, { admin: true, limit: 10 });
         route('get', '/admin', async req => {
             const db = await prepare();
             const state = ['ready', 'baseline', 'battle', 'completed', 'disputed', 'cancelled', 'expired'].includes(req.query.state) ? req.query.state : null;
@@ -374,5 +391,5 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }, { admin: true, limit: 6 });
     }
 
-    return { policy, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount };
+    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount };
 }
