@@ -4,6 +4,7 @@
  */
 
 import { getSurvivEconomy } from './economy.js';
+import { demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
 import { directionalWarnings } from './directional-warnings.js';
 import { getArenaResetZone, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
 import { SURVIV_STANDARD_FIREARM_IDS, SURVIV_WEAPONS } from './surviv-weapons.js';
@@ -8555,7 +8556,7 @@ export function fundSurvivEntry(room, player, totalFunding) {
     let remaining = Math.round((total - player.dollarBalance) * 100) / 100;
     let bot = null;
     const target = Math.min(SURVIV.botMaxCount, Math.max(1, room.players.filter(p => p !== player && p.hp > 0 && !p.disconnected).length + 1));
-    if (remaining >= eco.botStartBalance && room.bots.filter(b => b.hp > 0).length < target) {
+    if (!usesDemoBots(room) && remaining >= eco.botStartBalance && room.bots.filter(b => b.hp > 0).length < target) {
         const spawn = pickSurvivSpawn(room);
         if (spawn) {
             bot = spawnSurvivBotNear(room, spawn.x, spawn.y, { adminSpawned: false });
@@ -8565,6 +8566,19 @@ export function fundSurvivEntry(room, player, totalFunding) {
     }
     spawnLootFromPool(room, remaining);
     return { total, player: player.dollarBalance, bot: bot?.dollarBalance || 0, map: remaining };
+}
+
+export function maintainSurvivDemoBots(room, now, zone) {
+    if (zone?.fullyClosed || (zone?.progress > 0 && zone.radius < 1000)) return 0;
+    return maintainDemoBots(room, 'surviv', room.bots, slot => {
+        const spawn = pickSurvivSpawn(room);
+        if (!spawn) return null;
+        const bot = spawnSurvivBotNear(room, spawn.x, spawn.y, { adminSpawned: false });
+        bot.dollarBalance = demoNormalBotProfile(getSurvivEconomy(room.entryFeeUsd).playerStartBalance).dollars;
+        bot.botThinkAt = now + (slot % 8) * 25;
+        bot.botGlobalLootScanAt = now + (slot % 15) * 70;
+        return bot;
+    }, now);
 }
 
 export function maintainSurvivLoot(room, now, zone = null) {
@@ -9412,6 +9426,7 @@ export function processSurvivRoom(room, io, resetTime) {
     const zone = room.isBattleRoyale ? room.zone : getSurvivZone(resetTime, now);
     const effectiveRadius = zone?.radius ?? SURVIV.worldHalf;
 
+    if (usesDemoBots(room)) maintainSurvivDemoBots(room, now, zone);
     updateSurvivAirdrops(room, now, zone, resetTime);
     maintainSurvivLoot(room, now, zone);
 

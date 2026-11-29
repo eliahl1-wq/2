@@ -33,7 +33,7 @@ import {
     getAssociatedTokenAddressSync,
 } from '@solana/spl-token';
 import passport from 'passport';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import fetch from 'node-fetch'; // Se till att du kör 'npm install node-fetch'
 import {
     createEmailVerificationRequiredError,
@@ -45,6 +45,8 @@ import {
 import { createTokenLaunchService } from './token-launch-service.js';
 import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
 import { PUBLIC_FREE_PLAY_ROOM_OWNER, getPublicFreePlayEntryFee } from './public-free-mode.js';
+import { createGuestDemoAuth, guestDemoJoinMode, isGuestDemoRoom } from './guest-demo.js';
+import { demoCompetitiveBotBalance, demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
 import { REPORTED_TRANSACTION_MATCH, isFreePlayTransaction } from './reporting-filters.js';
 import {
     RELEASE_PHASES,
@@ -57,6 +59,7 @@ import {
     SLITHER,
     COMPETITIVE_SLITHER,
     createSlitherPlayer,
+    createSlitherBot,
     createCompetitiveSlitherPlayer,
     createCompetitiveSlitherAdminBot,
     eliminateCompetitiveSnake,
@@ -87,6 +90,7 @@ import {
     DEFAULT_COMPETITIVE_ENTRY_FEE,
     SURVIV_ENTRY_FEES,
     DEFAULT_SURVIV_ENTRY_FEE,
+    NORMAL_CASHOUT_FEE_PCT,
     normalizeEntryFee,
     normalizeCompetitiveEntryFee,
     normalizeSurvivEntryFee,
@@ -260,6 +264,15 @@ const balanceReader = createCachedBalanceReader({
 });
 const DEV_FREE_PLAY = process.env.DEV_FREE_PLAY === 'true';
 const JWT_SECRET = process.env.JWT_SECRET || randomBytes(32).toString('hex');
+const guestDemoAuth = createGuestDemoAuth(JWT_SECRET);
+const guestDemoIdentity = Symbol('guestDemoIdentity');
+const guestDemoJoins = new Set();
+const guestDemoSockets = new Set();
+const guestDemoEvents = new Set([
+    'joinGame', '0', '1', '2', 'slitherInput', 'survivInput',
+    'cashOutHold', 'cashOut', 'agarSpectateCam', 'slitherSpectateCam', 'survivSpectateCam',
+    'gameChatSend', 'gameEmote',
+]);
 if (!process.env.JWT_SECRET) {
     if (process.env.NODE_ENV === 'production') {
         throw new Error('JWT_SECRET must be configured in production');
@@ -2196,6 +2209,23 @@ function arenaCashoutUsd(player) {
     }
     return player?.balance ?? 0;
 }
+
+// A guest finishes a practice round only; no account/wallet/ledger/settlement calls.
+function finishGuestDemo(room, player) {
+    if (!player[guestDemoIdentity] || !isGuestDemoRoom(room)) return;
+    const amount = Math.max(0, Number(player.dollarBalance) || 0) * (1 - NORMAL_CASHOUT_FEE_PCT);
+    if (!room.isCompetitiveSlither && !room.isSurviv) {
+        if (player.mode === 'slither') flushSlitherBoostReserve(room, player);
+        if (!room.isResetting && !player.disconnected) keepArenaCashoutSpectator(room, player);
+    }
+    if (player.removeTimeout) clearTimeout(player.removeTimeout);
+    room.players = room.players.filter(candidate => candidate !== player);
+    if (!player.disconnected) io.to(player.id).emit('cashOutSuccess', {
+        amount,
+        gameSessionId: player.gameSessionId,
+        mode: player.mode,
+    });
+}
 async function executeTournamentCashout(player, room) {
     const scoreUsd = Math.max(0, Number(arenaCashoutUsd(player)) || 0);
     const playerId = player.id;
@@ -2904,6 +2934,7 @@ async function cashOutCompetitiveRoomPlayers(room) {
     let allSettled = true;
     const playersToProcess = [...room.players];
     for (const p of playersToProcess) {
+        if (p[guestDemoIdentity]) { finishGuestDemo(room, p); continue; }
         // Competitive admin bots have no account and are cleared only after
         // every real player cashout has settled.
         if (p.isBot) continue;
@@ -2946,6 +2977,7 @@ async function cashOutSurvivRoomPlayers(room) {
     const playersToProcess = [...room.players];
     let allSettled = true;
     for (const p of playersToProcess) {
+        if (p[guestDemoIdentity]) { finishGuestDemo(room, p); continue; }
         if (p.isCashingOut) {
             allSettled = false;
             continue;
@@ -2984,6 +3016,7 @@ async function cashOutRoomPlayers(room) {
     let allSettled = true;
     const playersToProcess = [...room.players];
     for (const p of playersToProcess) {
+        if (p[guestDemoIdentity]) { finishGuestDemo(room, p); continue; }
         if (p.isCashingOut || !acquireCashoutLock(p.mongoId)) {
             allSettled = false;
             console.log(`⏭️ Reset skip cashout for ${p.username} (cashout in progress)`);
@@ -3670,6 +3703,10 @@ function sensitiveRateLimit({ limit, windowMs }) {
         return next();
     };
 }
+app.post('/api/guest-demo/session', sensitiveRateLimit({ limit: 10, windowMs: 60_000 }), (req, res) => {
+    if (req.headers.origin && !isOriginAllowed(req.headers.origin)) return res.sendStatus(403);
+    res.set('Cache-Control', 'no-store').json(guestDemoAuth.issue());
+});
 setInterval(() => {
     const now = Date.now();
     for (const [key, value] of sensitiveRequestBuckets) if (value.resetAt <= now) sensitiveRequestBuckets.delete(key);
@@ -10441,7 +10478,7 @@ app.post('/api/admin/set-player-balance', authenticateAdmin, async (req, res) =>
 
         // Also update if they are active in-game
         for (const room of rooms) {
-            const p = room.players.find(pl => pl.mongoId.toString() === userId);
+            const p = room.players.find(pl => pl.mongoId && pl.mongoId.toString() === userId);
             if (p) {
                 p.dollarBalance = balance;
                 p.balance = balance;
@@ -11209,12 +11246,12 @@ app.post('/api/admin/force-cashout', authenticateAdmin, async (req, res) => {
     try {
         let found = null;
         for (const room of rooms) {
-            const p = room.players.find(pl => pl.mongoId.toString() === userId);
+            const p = room.players.find(pl => pl.mongoId && pl.mongoId.toString() === userId);
             if (p) { found = { room, player: p }; break; }
         }
         if (!found) {
             for (const room of competitiveSlitherRooms) {
-                const compP = room.players.find(pl => pl.mongoId.toString() === userId);
+                const compP = room.players.find(pl => pl.mongoId && pl.mongoId.toString() === userId);
                 if (compP) {
                     found = { room, player: compP };
                     break;
@@ -12150,6 +12187,7 @@ function foodBlobValueForRoom(room) {
 
 function findPlayerInArena(mongoId) {
     const key = mongoId?.toString();
+    if (!key) return null;
     for (const room of rooms) {
         const player = room.players.find(p => p.mongoId?.toString() === key);
         if (player) return { room, player };
@@ -12242,6 +12280,39 @@ function addBots(room, n, botStake = null) {
             }],
         });
     }
+}
+
+function maintainNormalDemoBots(room, mode, bots, resetTime) {
+    const slither = mode === 'slither';
+    const bounds = slither ? { radius: SLITHER.worldHalf } : {
+        cx: c.worldWidth / 2, cy: c.worldHeight / 2, radius: Math.hypot(c.worldWidth, c.worldHeight) / 2,
+    };
+    const zone = getArenaResetZone(resetTime, Date.now(), bounds);
+    if (zone?.fullyClosed || (zone?.progress > 0 && zone.radius < 800)) return;
+    maintainDemoBots(room, mode, bots, slot => {
+        const economy = getEconomy(room.entryFeeUsd);
+        const { dollars, massRatio } = demoNormalBotProfile(economy.playerStartBalance);
+        const nextCoordinate = zone?.progress > 0 ? () => {
+            const angle = Math.random() * Math.PI * 2;
+            const r = Math.sqrt(Math.random()) * zone.radius * 0.78;
+            return { x: zone.cx + r * Math.cos(angle), y: zone.cy + r * Math.sin(angle) };
+        } : undefined;
+        if (slither) {
+            const bot = createSlitherBot(room, dollars, { massRatio, nextCoordinate });
+            bots.push(bot);
+            return bot;
+        }
+        const bot = createAgarPlayer('demo_bot_' + randomUUID(), null, ' ', null, room,
+            economy.massStartBalance * massRatio, dollars);
+        if (nextCoordinate) {
+            const position = nextCoordinate();
+            bot.x = bot.cells[0].x = Math.max(0, Math.min(c.worldWidth, position.x));
+            bot.y = bot.cells[0].y = Math.max(0, Math.min(c.worldHeight, position.y));
+        }
+        Object.assign(bot, { isBot: true, botStake: dollars, targetX: bot.x, targetY: bot.y });
+        bots.push(bot);
+        return bot;
+    });
 }
 
 // Initiera alla rum
@@ -12993,7 +13064,119 @@ io.on('connection', (socket) => {
         }
     });
 
+    let nextGuestJoinAt = 0;
+    socket.use(([event], next) => {
+        if (!socket.guestDemoId || guestDemoEvents.has(event)) next();
+        // Guest sockets never dispatch account-only game events.
+    });
+    async function handleGuestDemoJoin(payload) {
+        const now = Date.now();
+        if (now < nextGuestJoinAt) {
+            socket.emit('error', 'Please wait a moment before joining again.');
+            return;
+        }
+        nextGuestJoinAt = now + 500;
+        const mode = guestDemoJoinMode(payload);
+        const identity = guestDemoAuth.verify(payload?.token);
+        if (!identity || !mode || socket.accountUserId || socketToken || (socket.guestDemoId && socket.guestDemoId !== identity.id)) {
+            socket.emit('error', 'This guest session can only enter Free Demo. Return to the lobby to start again.');
+            return;
+        }
+        if (guestDemoJoins.has(identity.id)) return;
+        if (guestDemoJoins.size >= 32 || (!socket.guestDemoId && guestDemoSockets.size >= 180)) {
+            socket.emit('error', 'Free Demo is at capacity right now. Try again shortly.');
+            return;
+        }
+        guestDemoJoins.add(identity.id);
+        try {
+            if (isArenaResetting() || rewardPoolAdminResetting) throw new Error('The arena is updating. Try again shortly.');
+            const socketRoom = getArenaRoomById(socket.roomId);
+            if (socketRoom && !isGuestDemoRoom(socketRoom)) throw new Error('Leave your current match before playing the demo.');
+            let previous;
+            for (const candidate of [...rooms, ...competitiveSlitherRooms, ...survivRooms]) {
+                if (!isGuestDemoRoom(candidate)) continue;
+                const player = candidate.players.find(p => p[guestDemoIdentity] === identity.id);
+                if (player) { previous = { room: candidate, player }; break; }
+            }
+            const rejoin = previous?.player.mode === mode;
+            if (payload.resumeOnly && !rejoin) throw new Error('Your previous demo ended. Return to the lobby to play again.');
+            if (!rejoin && isNewGameJoinLocked()) throw new Error('New entries are temporarily paused. Try again shortly.');
+            const room = rejoin ? previous.room : await getPublicFreePlayRoom(mode);
+            if (!socket.connected) return;
+            if (!isGuestDemoRoom(room) || isArenaResetting() || room.isResetting || (!rejoin && isNewGameJoinLocked())) {
+                throw new Error('The demo arena is temporarily unavailable.');
+            }
+            const entryFeeUsd = room.entryFeeUsd;
+            const surviv = mode === 'surviv';
+            const competitive = mode === 'competitive-slither';
+            const normalSlither = mode === 'slither';
+            const worldSize = surviv ? SURVIV.worldHalf * 2 : competitive ? COMPETITIVE_SLITHER.worldHalf * 2 : SLITHER.worldHalf * 2;
+            let player = rejoin ? previous.player : null;
+            if (!player) {
+                if (room.players.filter(p => p[guestDemoIdentity] && p.mode === mode).length >= 60) {
+                    throw new Error('This demo is full right now. Try another game or wait a moment.');
+                }
+                const economy = getEconomy(entryFeeUsd);
+                const color = util.randomSlitherColor();
+                player = surviv
+                    ? createSurvivPlayer(socket.id, null, identity.nickname, color, room)
+                    : competitive
+                        ? createCompetitiveSlitherPlayer(socket.id, null, identity.nickname, color, room)
+                        : normalSlither
+                            ? createSlitherPlayer(socket.id, null, identity.nickname, color, room, economy.massStartBalance, economy.playerStartBalance)
+                            : createAgarPlayer(socket.id, null, identity.nickname, null, room, economy.massStartBalance, economy.playerStartBalance);
+                player[guestDemoIdentity] = identity.id;
+                player.personalFreePlay = true;
+                player.gameSessionId = randomBytes(12).toString('hex');
+                if (surviv) {
+                    fundSurvivEntry(room, player, getSurvivJoinLootFunding(entryFeeUsd, { freePlay: true }));
+                } else if (!competitive) {
+                    const split = getJoinPoolSplit(entryFeeUsd, countHumansInMode(room, mode) + 1);
+                    const golden = getGoldenBlobValue(entryFeeUsd);
+                    room.foodPoolBalance += Math.max(0, split.food + split.ai - golden);
+                    if (normalSlither) spawnGoldenSlitherBlob(room, golden);
+                    else spawnGoldenAgarBlob(room, golden);
+                }
+                if (previous) {
+                    const oldSocket = io.sockets.sockets.get(previous.player.id);
+                    if (oldSocket?.id !== socket.id) oldSocket?.emit('forcedDisconnect');
+                    if (previous.player.removeTimeout) clearTimeout(previous.player.removeTimeout);
+                    if (previous.player.mode === 'slither') flushSlitherBoostReserve(previous.room, previous.player);
+                    previous.room.players = previous.room.players.filter(p => p !== previous.player);
+                }
+                room.players.push(player);
+            } else {
+                const oldSocket = io.sockets.sockets.get(player.id);
+                if (oldSocket?.id !== socket.id) oldSocket?.emit('forcedDisconnect');
+                if (player.removeTimeout) clearTimeout(player.removeTimeout);
+                delete player.removeTimeout;
+                player.id = socket.id;
+                player.disconnected = false;
+            }
+            if (room.spectators) room.spectators = room.spectators.filter(s => s.id !== socket.id);
+            if (room.agarSpectators) room.agarSpectators = room.agarSpectators.filter(s => s.id !== socket.id);
+            if (competitive) removeCompetitiveSpectator(room, socket.id);
+            if (surviv) removeSurvivSpectator(room, socket.id);
+            socket.roomId = room.id;
+            socket.guestDemoId = identity.id;
+            guestDemoSockets.add(socket.id);
+            socket.emit('welcome', player, {
+                mode, entryFeeUsd, rejoin, guestDemo: true, freeDemo: true, surviv,
+                competitiveSlither: competitive, circularMap: competitive, solPrice: SOL_PRICE_USD,
+                width: mode === 'agar' ? c.worldWidth : worldSize,
+                height: mode === 'agar' ? c.worldHeight : worldSize,
+                ...(surviv ? { zone: getSurvivZone(room.startTime + c.roomDuration) } : {}),
+            });
+        } catch (error) {
+            socket.emit('error', error.message || 'Unable to join the demo.');
+        } finally {
+            guestDemoJoins.delete(identity.id);
+        }
+    }
+
     async function handleJoinGame(payload) {
+        if (guestDemoAuth.recognizes(payload?.token)) return handleGuestDemoJoin(payload);
+        if (socket.guestDemoId) return socket.emit('error', 'Reconnect with your account to enter a paid match.');
         const { username, token, mode, entryFeeUsd: rawEntryFee, skinColor, skinId, useFreeTicket, adminFreeSurvivEntry, publicFreeMode, resumeOnly } = payload || {};
         if (rewardPoolAdminResetting) {
             socket.emit('error', 'Reward pool maintenance is in progress. Try again shortly.');
@@ -13277,6 +13460,7 @@ io.on('connection', (socket) => {
                     height: COMPETITIVE_SLITHER.worldHalf * 2,
                     mode: 'competitive-slither',
                     rejoin: false,
+                    paidEntry: !freePlay,
                     entryFeeUsd,
                     solPrice: SOL_PRICE_USD,
                     competitiveSlither: true,
@@ -13496,6 +13680,7 @@ io.on('connection', (socket) => {
                     height: SURVIV.worldHalf * 2,
                     mode: 'surviv',
                     rejoin: false,
+                    paidEntry: !freePlay && !useAdminFreeSurvivEntry,
                     entryFeeUsd,
                     adminFreeSurvivEntry: useAdminFreeSurvivEntry,
                     solPrice: SOL_PRICE_USD,
@@ -13765,8 +13950,9 @@ io.on('connection', (socket) => {
                 }
             } else {
                 const stdSplit = getJoinPoolSplit(entryFeeUsd, modeHumansAfterJoin);
-                foodAlloc = stdSplit.food;
-                aiAlloc = stdSplit.ai;
+                const demoBots = usesDemoBots(room);
+                foodAlloc = stdSplit.food + (demoBots ? stdSplit.ai : 0);
+                aiAlloc = demoBots ? 0 : stdSplit.ai;
             }
 
             const foodToPool = Math.max(0, foodAlloc - goldenBlobValue);
@@ -13863,7 +14049,7 @@ io.on('connection', (socket) => {
                     ? getSlitherTargetBots(modeHumansAfterJoin)
                     : getTargetBots(modeHumansAfterJoin);
 
-            if (gameMode === 'slither') {
+            if (!usesDemoBots(room) && gameMode === 'slither') {
                 targetBots += room.slitherBots.filter(b => b.adminSpawned).length;
                 const botsToSpawn = isFreeTicketPlay
                     ? Math.min(4, Math.max(0, targetBots - room.slitherBots.length))
@@ -13879,7 +14065,7 @@ io.on('connection', (socket) => {
                 } else if (room.slitherBots.length > targetBots) {
                     trimSlitherBots(room, targetBots);
                 }
-            } else {
+            } else if (!usesDemoBots(room)) {
                 targetBots += room.bots.filter(b => b.adminSpawned).length;
                 const botsToSpawn = isFreeTicketPlay
                     ? Math.min(4, Math.max(0, targetBots - room.bots.length))
@@ -14038,6 +14224,7 @@ io.on('connection', (socket) => {
                 height: gameMode === 'slither' ? SLITHER.worldHalf * 2 : c.worldHeight,
                 mode: gameMode,
                 rejoin: false,
+                paidEntry: !freePlay && !isFreeTicketPlay && !switchingNormalMode,
                 entryFeeUsd,
                 solPrice: SOL_PRICE_USD,
             });
@@ -14494,6 +14681,10 @@ io.on('connection', (socket) => {
         p.cashoutHoldStartedAt = 0;
         p.cashoutHoldCompletedAt = 0;
 
+        if (p[guestDemoIdentity]) {
+            finishGuestDemo(room, p);
+            return;
+        }
         if (!acquireCashoutLock(p.mongoId)) {
             socket.emit('error', 'Cashout already in progress.');
             return;
@@ -14600,6 +14791,7 @@ io.on('connection', (socket) => {
     });
 
     socket.on('disconnect', (reason) => {
+        guestDemoSockets.delete(socket.id);
         console.log(`[socket disconnect] id=${socket.id} room=${socket.roomId || 'none'} reason=${reason}`);
         const room = getArenaRoomById(socket.roomId);
         if (!room) return;
@@ -14640,7 +14832,7 @@ io.on('connection', (socket) => {
             return;
         }
 
-        const disconnectGraceMs = room.isCompetitiveSlither || player.mode === 'competitive-slither'
+        const disconnectGraceMs = player[guestDemoIdentity] || room.isCompetitiveSlither || player.mode === 'competitive-slither'
             ? 30_000
             : 5 * 60 * 1000;
 
@@ -14910,13 +15102,28 @@ function processCompetitiveSlitherTick() {
     for (const room of competitiveSlitherRooms) {
         if (room.isResetting) continue;
 
-        const activeHumans = room.players.filter(p => !p.isBot && !p.disconnected).length;
+        let activeHumans = 0;
+        for (const p of room.players) {
+            if (!p.isBot && !p.disconnected) activeHumans++;
+        }
         const spectatorCount = room.competitiveSpectators?.length ?? 0;
         // Bots can remain funded between visits, but simulating invisible rooms
         // steals time from active Slither rooms on the same 40 Hz event loop.
         if (activeHumans === 0 && spectatorCount === 0) continue;
 
         const resetTime = room.startTime + c.roomDuration;
+        if (usesDemoBots(room)) {
+            const radius = getCompetitiveEffectiveRadius(resetTime);
+            if (radius >= 800) {
+                maintainDemoBots(room, 'competitive-slither', room.players, slot => {
+                    const start = getCompetitiveEconomy(room.entryFeeUsd).dollarStart;
+                    const bot = createCompetitiveSlitherAdminBot(room, radius, null, null,
+                        demoCompetitiveBotBalance(start));
+                    room.players.push(bot);
+                    return bot;
+                });
+            }
+        }
         syncCompetitiveSlitherFood(room, activeHumans);
         const lb = processCompetitiveSlitherRoom(
             room,
@@ -14939,9 +15146,10 @@ function processSurvivTick() {
     for (const room of survivRooms) {
         if (room.isResetting) continue;
         maybeLogSurvivRoomValueInvariant(room);
-        const alivePlayerCount = room.players.filter(player => !player._eliminated && player.hp > 0).length;
+        const demo = usesDemoBots(room);
         const spectatorCount = room.spectators?.length ?? 0;
-        if (alivePlayerCount === 0 && spectatorCount === 0) continue;
+        if (spectatorCount === 0 && !room.players.some(player =>
+            !player._eliminated && player.hp > 0 && (!demo || !player.disconnected))) continue;
 
         const resetTime = room.startTime + c.roomDuration;
         const lbData = processSurvivRoom(room, io, resetTime);
@@ -15054,33 +15262,39 @@ setInterval(() => {
 function processRoom(room) {
     if (room.isResetting) return; // Pause during global reset
 
+    const demo = usesDemoBots(room);
+    const agarAwake = !demo || (room.agarSpectators?.length || 0) > 0
+        || room.players.some(p => !p.disconnected && (!p.mode || p.mode === 'agar'));
+    const slitherAwake = !demo || (room.spectators?.length || 0) > 0
+        || room.players.some(p => !p.disconnected && p.mode === 'slither');
+    if (!agarAwake && !slitherAwake) return;
     const isSandbox = room.isSandbox === true;
     room.resetZone = !isSandbox && !room.isBattleRoyale && !room.isTournament
         ? getArenaResetZone(room.startTime + c.roomDuration, Date.now(), {
             cx: c.worldWidth / 2, cy: c.worldHeight / 2, radius: Math.hypot(c.worldWidth, c.worldHeight) / 2,
         }) : null;
-    applyAgarResetZone(room, room.resetZone, Date.now(), (player, dollars) => {
+    if (agarAwake) applyAgarResetZone(room, room.resetZone, Date.now(), (player, dollars) => {
         if (player.isBot) return;
         keepAgarSpectator(room, player);
         io.to(player.id).emit('RIP');
         if (!player.personalFreePlay) User.findByIdAndUpdate(player.mongoId, { $inc: { playtime: Date.now() - player.startTime } })
             .catch(error => console.error('Reset zone playtime:', error.message));
-        Transaction.create({ userId: player.mongoId, type: 'game', amount: dollars, status: 'confirmed',
+        if (player.mongoId) Transaction.create({ userId: player.mongoId, type: 'game', amount: dollars, status: 'confirmed',
             excludedFromReports: !!player.personalFreePlay,
             meta: { event: 'death', reason: 'Arena Death', damageKind: 'reset_zone', mode: 'agar',
                 entryFeeUsd: player.entryFeeUsd, inGameBalanceUsd: dollars,
                 gameSessionId: player.gameSessionId || null, ...(player.personalFreePlay ? { simulated: true } : {}) },
         }).catch(error => console.error('Reset zone death log:', error.message));
     });
-    const agarHumans = countActiveHumansByMode(room, 'agar');
-    const slitherHumans = countActiveHumansByMode(room, 'slither');
+    const agarHumans = agarAwake ? countActiveHumansByMode(room, 'agar') : 0;
+    const slitherHumans = slitherAwake ? countActiveHumansByMode(room, 'slither') : 0;
 
     // IDLE ROOM CLEANUP: paid bot value becomes owner profit. Only unused,
     // never-spawned AI budget is returned to food.
     const activeHumans = agarHumans + slitherHumans;
     if (activeHumans > 0) {
         room.lastHumanTime = Date.now();
-    } else {
+    } else if (!demo) {
         if (!room.lastHumanTime) {
             room.lastHumanTime = Date.now();
         }
@@ -15130,7 +15344,11 @@ function processRoom(room) {
     if (roomViewerCount === 0) return;
 
     // DYNAMIC BOT SCALING (mode-specific, continuously maintained)
-    if (!isSandbox || room.sandboxAutoBots) {
+    if (demo) {
+        const resetTime = room.startTime + c.roomDuration;
+        if (agarAwake) maintainNormalDemoBots(room, 'agar', room.bots, resetTime);
+        if (slitherAwake) maintainNormalDemoBots(room, 'slither', room.slitherBots, resetTime);
+    } else if (!isSandbox || room.sandboxAutoBots) {
         const agarHumansInArena = effectiveHumanCountForBots(room, 'agar');
         const slitherHumansInArena = effectiveHumanCountForBots(room, 'slither');
 
@@ -15202,9 +15420,9 @@ function processRoom(room) {
             protectedAgarFoodCount,
             NORMAL_AGAR_MAX_FOOD,
         );
-        if (agarInArena <= 0) {
+        if (agarAwake && agarInArena <= 0) {
             if ((room.agarSpectators?.length || 0) === 0) clearAgarFood(room);
-        } else {
+        } else if (agarAwake) {
             const now = Date.now();
             if (!room._lastAgarFoodSync) room._lastAgarFoodSync = 0;
             if (now - room._lastAgarFoodSync >= 750) {
@@ -15221,16 +15439,16 @@ function processRoom(room) {
         const slitherDensity = room.isTournament && room.tournamentGameMode === 'slither'
             ? baseDensity * 4.5
             : baseDensity;
-        syncSlitherFood(room, pelletValue, foodBudgets.slither, slitherInArena, slitherDensity);
+        if (slitherAwake) syncSlitherFood(room, pelletValue, foodBudgets.slither, slitherInArena, slitherDensity);
 
         if (room.viruses.length < c.virusCount) addViruses(room, c.virusCount - room.viruses.length);
     }
 
-    const allUsers = [
+    const allUsers = agarAwake ? [
         ...room.players.filter(p => p.mode !== 'slither' && !p.disconnected && !p.cashoutSettling),
         ...room.bots,
-    ];
-    rebuildQuadTree(room, allUsers);
+    ] : [];
+    if (agarAwake) rebuildQuadTree(room, allUsers);
     const userMap = new Map();
     allUsers.forEach(u => userMap.set(u.id, u));
 
@@ -15263,17 +15481,17 @@ function processRoom(room) {
                 );
             const botMax = Math.min(getEconomy(room.entryFeeUsd).botMaxBalance, fundedRoomRemaining);
             if (botWealth > botMax && !player.adminSpawned) {
-                if (player.freeTicketRewardFunded) room.foodPoolBalance += botWealth;
+                if (player.freeTicketRewardFunded || demo) room.foodPoolBalance += botWealth;
                 else room.ownerBalance = (Number(room.ownerBalance) || 0) + botWealth;
                 room.bots = room.bots.filter(b => b.id !== player.id);
                 const currentHumans = effectiveHumanCountForBots(room, 'agar');
                 const autoBotsCount = room.bots.filter(b => !b.adminSpawned).length;
-                if (autoBotsCount < getTargetBots(currentHumans)) addBots(room, 1);
+                if (!demo && autoBotsCount < getTargetBots(currentHumans)) addBots(room, 1);
                 return;
             }
 
             // BOT CASHOUT LOGIC (Only in real rooms, not sandbox/freeplay)
-            const isFreePlay = room.isSandbox || room.isFreeTicketRoom || process.env.DEV_FREE_PLAY === 'true';
+            const isFreePlay = demo || room.isSandbox || room.isFreeTicketRoom || process.env.DEV_FREE_PLAY === 'true';
             if (!isFreePlay && !player.adminSpawned) {
                 const head = botCells[0];
                 const cashoutThreat = allUsers.some(other => {
@@ -15618,7 +15836,7 @@ function processRoom(room) {
                                         if (!victim.personalFreePlay) User.findByIdAndUpdate(victimMongoId, { $inc: { playtime: sessionPlaytime } })
                                             .catch(err => console.error("Error updating playtime on death:", err));
 
-                                        Transaction.create({
+                                        if (victimMongoId) Transaction.create({
                                             userId: victimMongoId,
                                             type: 'game',
                                             amount: balanceAtDeath,
@@ -15646,7 +15864,7 @@ function processRoom(room) {
                                         room.bots = room.bots.filter(b => b.id !== victim.id);
                                         const currentHumans = effectiveHumanCountForBots(room, 'agar');
                                         const autoBotsCount = room.bots.filter(b => !b.adminSpawned).length;
-                                        if (autoBotsCount < getTargetBots(currentHumans)) addBots(room, 1);
+                                        if (!demo && autoBotsCount < getTargetBots(currentHumans)) addBots(room, 1);
                                     }
                                 }
                             }
@@ -15683,13 +15901,13 @@ function processRoom(room) {
         }
     });
 
-    room.ejected.forEach(e => { e.x += e.vx; e.y += e.vy; e.vx *= 0.9; e.vy *= 0.9; });
+    if (agarAwake) room.ejected.forEach(e => { e.x += e.vx; e.y += e.vy; e.vx *= 0.9; e.vy *= 0.9; });
 
-    rebuildQuadTree(room, allUsers);
+    if (agarAwake) rebuildQuadTree(room, allUsers);
 
     // Slither server-side physics tick (40Hz) — network broadcast at 40Hz
     room.resetAt = room.startTime + c.roomDuration;
-    const slitherLeaderboard = processSlitherRoom(room, io, User, Transaction);
+    const slitherLeaderboard = slitherAwake ? processSlitherRoom(room, io, User, Transaction) : null;
 
     const slitherMeta = {
         zone: room.isSandbox ? room.sandboxZone || null : getArenaResetZone(room.startTime + c.roomDuration, Date.now(), { radius: SLITHER.worldHalf }),
@@ -15698,7 +15916,7 @@ function processRoom(room) {
         isResetting: room.isResetting,
         battleRoyale: room.isBattleRoyale === true,
     };
-    broadcastSlitherState(room, io, slitherLeaderboard, slitherMeta);
+    if (slitherAwake) broadcastSlitherState(room, io, slitherLeaderboard, slitherMeta);
 
     // Skicka leaderboard separat för prestanda (Inkludera bottar)
     const leaderboardData = allUsers

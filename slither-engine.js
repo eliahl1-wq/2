@@ -285,13 +285,13 @@ export function isSpawnClear(room, x, y, minDist = 200) {
     return true;
 }
 
-export function pickSlitherSpawn(room) {
+export function pickSlitherSpawn(room, nextCoordinate = () => randomCoordInRoom(room)) {
     let bestX = 0;
     let bestY = 0;
     let maxMinDist = -1;
 
     for (let i = 0; i < 100; i++) {
-        const { x, y } = randomCoordInRoom(room);
+        const { x, y } = nextCoordinate();
         let minDistToAnySegment = Infinity;
 
         for (const { entity: s } of getAllSlitherSnakes(room)) {
@@ -326,7 +326,7 @@ export function pickSlitherSpawn(room) {
         return { x: bestX, y: bestY };
     }
 
-    return randomCoordInRoom(room);
+    return nextCoordinate();
 }
 
 function clampInput(dx, dy) {
@@ -403,9 +403,12 @@ export function syncBRSlitherFood(room, playerCount) {
     }
 }
 
-export function createSlitherBot(room, botBalance = SLITHER.botStartBalance) {
-    const { x, y } = pickSlitherSpawn(room);
-    const startMass = getEconomy(room.entryFeeUsd ?? DEFAULT_ENTRY_FEE).massStartBalance;
+export function createSlitherBot(room, botBalance = SLITHER.botStartBalance, demo = null) {
+    const { x, y } = pickSlitherSpawn(room, demo?.nextCoordinate);
+    const baselineMass = getEconomy(room.entryFeeUsd ?? DEFAULT_ENTRY_FEE).massStartBalance;
+    // Slither's segment curve floors at player spawn size. Spread the demo
+    // profiles over that floor and the first few growth steps.
+    const startMass = baselineMass * (demo ? 1 + Math.max(0, demo.massRatio - 0.72) * 0.52 : 1);
     const angle = Math.random() * Math.PI * 2;
     return {
         id: 'slither_bot_' + randId(),
@@ -2446,12 +2449,12 @@ export function processSlitherRoom(room, io, User, Transaction = null) {
                 const botMax = getEconomy(room.entryFeeUsd ?? DEFAULT_ENTRY_FEE).botMaxBalance;
                 const botWealth = snake.dollarBalance ?? snake.balance;
                 if (botWealth > botMax && !snake.adminSpawned) {
-                    toRemove.push({ snake, isHuman, killer: null, returnToPool: false, botRemovedForProfit: true });
+                    toRemove.push({ snake, isHuman, killer: null, returnToPool: room.isPersonalFreePlay === true, botRemovedForProfit: !room.isPersonalFreePlay });
                     continue;
                 }
 
                 // BOT CASHOUT LOGIC (Only in real rooms, not sandbox/freeplay)
-                const isFreePlay = room.isSandbox || room.isFreeTicketRoom || process.env.DEV_FREE_PLAY === 'true';
+                const isFreePlay = room.isSandbox || room.isPersonalFreePlay || room.isFreeTicketRoom || process.env.DEV_FREE_PLAY === 'true';
                 if (!isFreePlay && !snake.adminSpawned) {
                     const head = snake.segments?.[0];
                     const cashoutThreat = !!head && allSnakes.some(({ entity: other }) => {
@@ -2555,7 +2558,7 @@ export function processSlitherRoom(room, io, User, Transaction = null) {
                 room.botCashoutCount = (Number(room.botCashoutCount) || 0) + 1;
                 room.botCashoutUsd = (Number(room.botCashoutUsd) || 0) + lostDollars;
             }
-        } else if (!isBR && respawnBot) {
+        } else if (!isBR && !room.isPersonalFreePlay && respawnBot) {
             const humansInArena = room.players.filter(p => p.mode === 'slither').length;
             const effectiveHumans = humansInArena > 0 ? humansInArena : (room.slitherBots.length > 0 ? 1 : 0);
             const targetBots = room.isFreeTicketRoom
@@ -2852,13 +2855,13 @@ export function isCompetitiveSpawnClear(room, x, y, minDist = 120) {
     return true;
 }
 
-function pickCompetitiveSpawn(room) {
+function pickCompetitiveSpawn(room, nextCoordinate = randomCompetitiveSpawnCoord) {
     let bestX = 0;
     let bestY = 0;
     let maxMinDist = -1;
 
     for (let i = 0; i < 100; i++) {
-        const { x, y } = randomCompetitiveSpawnCoord();
+        const { x, y } = nextCoordinate();
         let minDistToAnySegment = Infinity;
 
         for (const { entity: s } of getCompetitiveSnakes(room)) {
@@ -2893,7 +2896,7 @@ function pickCompetitiveSpawn(room) {
         return { x: bestX, y: bestY };
     }
 
-    return randomCompetitiveSpawnCoord();
+    return nextCoordinate();
 }
 
 export function getCompetitiveEffectiveRadius(resetTime) {
@@ -2908,12 +2911,18 @@ export function clampCompetitiveSpawnToZone(x, y, effectiveRadius, balance) {
     return { x: x * scale, y: y * scale };
 }
 
-export function createCompetitiveSlitherAdminBot(room, effectiveRadius, nearX = null, nearY = null) {
+export function createCompetitiveSlitherAdminBot(room, effectiveRadius, nearX = null, nearY = null, demoBalance = null) {
     const eco = getCompetitiveEconomy(room.entryFeeUsd);
     const startMass = eco.playerStartBalance;
     let spawn;
 
-    if (Number.isFinite(nearX) && Number.isFinite(nearY)) {
+    if (demoBalance != null) {
+        spawn = pickCompetitiveSpawn(room, () => {
+            const radius = Math.sqrt(Math.random()) * Math.max(0, effectiveRadius * 0.78 - 180);
+            const angle = Math.random() * Math.PI * 2;
+            return { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius };
+        });
+    } else if (Number.isFinite(nearX) && Number.isFinite(nearY)) {
         spawn = clampCompetitiveSpawnToZone(nearX, nearY, effectiveRadius, startMass);
     } else {
         const maxRadius = Math.max(0, effectiveRadius - Math.max(180, headRadiusForBalance(startMass) * 6));
@@ -2933,9 +2942,9 @@ export function createCompetitiveSlitherAdminBot(room, effectiveRadius, nearX = 
         mode: 'competitive-slither',
         kills: 0,
         balance: startMass,
-        dollarBalance: eco.dollarStart,
+        dollarBalance: demoBalance ?? eco.dollarStart,
         entryFeeUsd: eco.entryFeeUsd,
-        botStake: eco.dollarStart,
+        botStake: demoBalance ?? eco.dollarStart,
         startTime: Date.now(),
         color: util.randomSlitherColor(),
         x,
@@ -2952,7 +2961,7 @@ export function createCompetitiveSlitherAdminBot(room, effectiveRadius, nearX = 
         screenWidth: 1920,
         screenHeight: 1080,
         isBot: true,
-        adminSpawned: true,
+        adminSpawned: demoBalance == null,
     };
 }
 
