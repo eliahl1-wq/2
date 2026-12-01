@@ -64,7 +64,15 @@ export function mergeEvidence(previous, logs, match) {
     return { evidence, ambiguous: evidence.length > 1 || evidence.some(row => row.conflict) };
 }
 
-export function createClashRoyaleAdapter({ apiKey, tokenVerification = false, fetchImpl = fetch, clock = Date.now, sleep = delay, timeoutMs = 5000 } = {}) {
+const verificationDenialReasons = new Set([
+    'accessDenied',
+    'accessDenied.invalidIp',
+    'accessDenied.invalidToken',
+    'accessDenied.missingToken',
+    'accessDenied.insufficientPermissions',
+]);
+
+export function createClashRoyaleAdapter({ apiKey, tokenVerification = false, fetchImpl = fetch, clock = Date.now, sleep = delay, timeoutMs = 5000, warn = console.warn } = {}) {
     const cache = new Map(), pending = new Map();
     let active = 0, cooldownUntil = 0, recent = [];
     let health = { status: 'not_checked', at: null };
@@ -99,7 +107,15 @@ export function createClashRoyaleAdapter({ apiKey, tokenVerification = false, fe
                         throw unavailable('PROVIDER_RATE_LIMIT');
                     }
                     if (response.status >= 500 && !body && attempt === 0) { await sleep(250); continue; }
-                    if (response.status === 401 || response.status === 403) throw unavailable(body ? 'VERIFY_TOKEN_ACCESS_DENIED' : 'PROVIDER_ACCESS_DENIED');
+                    if (response.status === 401 || response.status === 403) {
+                        if (body) {
+                            const details = await response.json().catch(() => null);
+                            // Never log provider messages or arbitrary reason strings: they may contain credentials or identifiers.
+                            const reason = verificationDenialReasons.has(details?.reason) ? details.reason : 'unspecified';
+                            warn(`[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=${response.status} providerReason=${reason}`);
+                        }
+                        throw unavailable(body ? 'VERIFY_TOKEN_ACCESS_DENIED' : 'PROVIDER_ACCESS_DENIED');
+                    }
                     if (response.status === 404 && !body) throw externalError(404, 'Clash Royale account or battle log was not found.', 'PROVIDER_NOT_FOUND');
                     if (!response.ok) throw unavailable('PROVIDER_REJECTED_REQUEST');
                     const value = await response.json().catch(() => null);

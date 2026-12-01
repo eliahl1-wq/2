@@ -92,7 +92,7 @@ test('provider client uses fixed official origin, coalesces GETs, and does not c
 
 test('provider rejects invalid proof, scopes, schema errors and backs off on rate limits', async () => {
     const create = (response, extra = {}) => createClashRoyaleAdapter({ apiKey: 'fixture', tokenVerification: true,
-        fetchImpl: async () => response(), sleep: async () => {}, ...extra });
+        fetchImpl: async () => response(), sleep: async () => {}, warn: () => {}, ...extra });
     await assert.rejects(create(() => json({ status: 'invalid' })).proveOwnership(a, 'token'), { code: 'TOKEN_REJECTED' });
     await assert.rejects(create(() => json({ status: 'ok' }), { tokenVerification: false }).proveOwnership(a, 'token'), { code: 'VERIFY_TOKEN_NOT_ENABLED' });
     await assert.rejects(create(() => json({}, 403)).proveOwnership(a, 'token'), { code: 'VERIFY_TOKEN_ACCESS_DENIED' });
@@ -105,6 +105,29 @@ test('provider rejects invalid proof, scopes, schema errors and backs off on rat
     let retries = 0;
     const outage = create(() => ++retries === 1 ? json({}, 502) : json([battle()]));
     assert.equal((await outage.battles(a)).length, 1);
+});
+
+test('verification denial logs only the upstream status and an allowlisted reason', async () => {
+    const logs = [];
+    const responses = [
+        json({ reason: 'accessDenied.invalidIp', message: 'Bearer fixture-key; player #P0Y; token fixturetoken' }, 403),
+        json({ reason: 'unexpected fixturetoken\nforged log', message: '192.0.2.1' }, 401),
+        new Response('<html>fixture-key</html>', { status: 403 }),
+        json({ reason: 'accessDenied.invalidToken' }, 403),
+    ];
+    const api = createClashRoyaleAdapter({
+        apiKey: 'fixture-key', tokenVerification: true, warn: line => logs.push(line),
+        fetchImpl: async () => responses.shift(),
+    });
+    for (let i = 0; i < 3; i++) {
+        await assert.rejects(api.proveOwnership(a, 'fixturetoken'), { status: 503, code: 'VERIFY_TOKEN_ACCESS_DENIED' });
+    }
+    await assert.rejects(api.profile(a, { fresh: true }), { status: 503, code: 'PROVIDER_ACCESS_DENIED' });
+    assert.deepEqual(logs, [
+        '[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=403 providerReason=accessDenied.invalidIp',
+        '[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=401 providerReason=unspecified',
+        '[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=403 providerReason=unspecified',
+    ]);
 });
 
 const users = { [A]: 'admin', [B]: 'tester', [C]: 'ordinary' };
