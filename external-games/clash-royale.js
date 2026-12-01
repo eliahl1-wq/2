@@ -11,6 +11,14 @@ export function normalizeTag(input) {
     return '#' + tag.replace(/^#/, '');
 }
 
+export function normalizePlayerId(input) {
+    const value = typeof input === 'string' ? input.trim() : '';
+    if (!value || value.length > 64 || !/^[\p{L}\p{M}\p{N}_. -]+$/u.test(value) || !/[\p{L}\p{N}]/u.test(value)) {
+        throw externalError(400, 'Enter the Supercell Player ID shown on your profile, not your #player tag.', 'INVALID_PLAYER_ID');
+    }
+    return value;
+}
+
 // A single empirically reviewed Friendly Triple Draft tuple, not a guessed ID or label.
 export function parseBattleRule(value) {
     try {

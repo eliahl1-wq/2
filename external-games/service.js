@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createClashRoyaleAdapter, externalError, normalizeTag, parseBattleRule } from './clash-royale.js';
+import { createClashRoyaleAdapter, externalError, normalizePlayerId, normalizeTag, parseBattleRule } from './clash-royale.js';
 
 const MIN = 60_000;
 const LIVE = ['ready', 'baseline', 'battle'];
@@ -109,7 +109,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     function publicMatch(match) {
         if (!match) return null;
         const { _id, state, players, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice } = match;
-        return { id: _id, state, players, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice };
+        const visiblePlayers = LIVE.includes(state) ? players : players.map(({ playerId, ...player }) => player);
+        return { id: _id, state, players: visiblePlayers, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice };
     }
 
     async function finish(db, opt, match, state, reason, extra = {}) {
@@ -123,7 +124,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         if (settings.paused || !policy.rule || !provider.health().configured) return;
         // Keep this private preview below the provider polling budget.
         if (await db.matches.countDocuments({ state: { $in: LIVE } }, { ...opt, limit: 6 }) >= 6) return;
-        const queued = await db.seats.find({ state: 'queued', expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
+        const queued = await db.seats.find({ state: 'queued', 'profile.playerId': { $type: 'string' }, expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
         const picked = choosePair(queued, now);
         if (!picked) return;
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
@@ -166,12 +167,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             match: publicMatch(requestedRoom || match), serverNow: new Date(clock()), history: history.map(publicMatch), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
-    async function linkAccount(actor, tag) {
+    async function linkAccount(actor, tag, playerId) {
+        playerId = normalizePlayerId(playerId);
         const db = await prepare();
         const [existing, seat] = await Promise.all([db.links.findOne({ _id: actor.id }), db.seats.findOne({ _id: actor.id })]);
         if (seat) throw conflict('Leave matchmaking before changing your linked account.');
         if (existing && existing.profile.tag !== tag) throw conflict('This Arenifi account already has a permanent player tag.');
-        const profile = await provider.profile(tag, { fresh: true });
+        const profile = { ...await provider.profile(tag, { fresh: true }), playerId };
         try {
             return await transaction(async (db, opt) => {
                 if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
@@ -196,6 +198,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (await db.seats.findOne({ _id: actor.id }, opt)) return;
             const link = await db.links.findOne({ _id: actor.id, active: true }, opt);
             if (!link || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
+            if (!link.profile.playerId) throw conflict('Add your Supercell Player ID before joining the queue.');
             const now = clock();
             await db.seats.insertOne({ _id: actor.id, state: 'queued', profile: link.profile, joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
             await pair(db, opt, settings, now);
@@ -313,7 +316,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             });
         route('get', '/state', (req, actor) => snapshot(actor, req.query.room), { limit: 180 });
         route('post', '/profile', req => provider.profile(normalizeTag(req.body?.tag)), { limit: 12 });
-        route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag)), { limit: 6 });
+        route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag), req.body?.playerId), { limit: 6 });
         route('post', '/unlink', (_req, actor) => transaction(async (db, opt) => {
             if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
             if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before disconnecting.');

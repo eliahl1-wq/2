@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { MongoClient } from 'mongodb';
 import { randomUUID } from 'node:crypto';
-import { createClashRoyaleAdapter, mergeEvidence, normalizeBattle, normalizeTag, parseBattleRule } from './clash-royale.js';
+import { createClashRoyaleAdapter, mergeEvidence, normalizeBattle, normalizePlayerId, normalizeTag, parseBattleRule } from './clash-royale.js';
 import { choosePair, createExternalGames, getExternalPolicy, nextMatchState } from './service.js';
 
 const A = '000000000000000000000001', B = '000000000000000000000002', C = '000000000000000000000003';
@@ -105,6 +105,13 @@ test('provider rejects denied reads and schema errors and backs off on rate limi
 });
 
 
+test('Supercell Player ID is distinct from a tag and only accepts bounded plain text', () => {
+    assert.equal(normalizePlayerId('  Räven02  '), 'Räven02');
+    for (const invalid of [undefined, '', '#P0Y', '<b>test</b>', 'one\ntwo', 'https://example.test', 'a'.repeat(65)]) {
+        assert.throws(() => normalizePlayerId(invalid), { code: 'INVALID_PLAYER_ID' });
+    }
+});
+
 const users = { [A]: 'admin', [B]: 'tester', [C]: 'ordinary' };
 const User = { findById: id => ({ select: () => ({ lean: async () => users[id] ? { _id: id, username: users[id] } : null }) }),
     findOne: ({ username }) => User.findById(Object.keys(users).find(id => users[id] === username)) };
@@ -183,7 +190,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
     try {
         const service = build({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
         await withHttp(service, async call => {
-            const link = (id, tag) => call(id, '/link', 'POST', { tag });
+            const link = (id, tag) => call(id, '/link', 'POST', { tag, playerId: id === A ? 'FixtureAdmin' : 'FixtureTester' });
             assert.equal((await link(B, b)).status, 404);
             assert.equal((await call(A, '/admin/access', 'POST', { username: 'tester', active: true })).status, 200);
             assert.equal((await link(A, '#INVALID')).status, 400);
@@ -194,6 +201,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             for (const response of await Promise.all([queue(A), queue(A), queue(B), queue(B)])) assert.equal(response.status, 200);
             const [left, right] = await Promise.all([state(call, A), state(call, B)]);
             assert.equal(left.match.id, right.match.id);
+            assert.equal(left.match.players.find(player => player.id === B).playerId, 'FixtureTester');
             const room = `/state?room=${left.match.id}`;
             assert.equal((await (await call(B, room)).json()).match.id, left.match.id);
             assert.equal((await call(C, room)).status, 404);
@@ -218,6 +226,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             await Promise.all([service.tick(), restarted.tick()]);
             const after = await state(call, A);
             assert.equal(after.stats.wins, 1);
+            assert.ok(after.history[0].players.every(player => !('playerId' in player)));
             assert.equal(after.match, null);
             assert.equal((await (await call(B, room)).json()).match.state, 'completed');
             assert.equal((await state(call, B)).stats.losses, 1);
