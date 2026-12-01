@@ -12,6 +12,12 @@ const conflict = message => externalError(409, message);
 const idPattern = /^[a-f0-9]{24}$/i;
 const roomPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const bool = value => value === 'true';
+const TRIPLE_DRAFT = 'triple-draft';
+const CLASSIC = 'classic-1v1';
+function clashMode(value = TRIPLE_DRAFT) {
+    if (value !== TRIPLE_DRAFT && value !== CLASSIC) throw externalError(400, 'Unknown Clash Royale mode.');
+    return value;
+}
 
 export function getExternalPolicy(env = process.env) {
     const testers = new Set(String(env.EXTERNAL_GAMES_TESTER_IDS || '').split(',').map(x => x.trim().toLowerCase()).filter(x => idPattern.test(x)));
@@ -22,7 +28,10 @@ export function getExternalPolicy(env = process.env) {
         realStakesRequested: bool(env.CLASH_ROYALE_REAL_STAKES_ENABLED),
         realStakes: false,
         allow: (id, admin) => admin || testers.has(String(id).toLowerCase()),
-        rule: parseBattleRule(env.CLASH_ROYALE_TRIPLE_DRAFT_RULE),
+        rules: {
+            [TRIPLE_DRAFT]: parseBattleRule(env.CLASH_ROYALE_TRIPLE_DRAFT_RULE),
+            [CLASSIC]: parseBattleRule(env.CLASH_ROYALE_CLASSIC_1V1_RULE),
+        },
     };
 }
 
@@ -34,7 +43,7 @@ export function nextMatchState(match, state, now, reason = null) {
 export function choosePair(seats, now) {
     for (let i = 0; i < seats.length; i++) for (let j = i + 1; j < seats.length; j++) {
         const a = seats[i], b = seats[j];
-        if (a._id === b._id || a.profile.tag === b.profile.tag) continue;
+        if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)) continue;
         const waited = Math.max(0, now - Math.min(+a.joinedAt, +b.joinedAt));
         if (Math.abs(a.profile.trophies - b.profile.trophies) <= 500 + 250 * Math.floor(waited / 15_000)) return [a, b];
     }
@@ -108,9 +117,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     const auditEvent = (db, opt, id, event, fields = {}) => db.audit.insertOne({ id, event, at: new Date(clock()), ...fields }, opt);
     function publicMatch(match) {
         if (!match) return null;
-        const { _id, state, players, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice } = match;
+        const { _id, state, mode, players, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice } = match;
         const visiblePlayers = LIVE.includes(state) ? players : players.map(({ playerId, ...player }) => player);
-        return { id: _id, state, players: visiblePlayers, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice };
+        return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice };
     }
 
     async function finish(db, opt, match, state, reason, extra = {}) {
@@ -120,11 +129,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         return next;
     }
 
-    async function pair(db, opt, settings, now) {
-        if (settings.paused || !policy.rule || !provider.health().configured) return;
+    async function pair(db, opt, settings, now, mode) {
+        const rule = policy.rules[mode];
+        if (settings.paused || !rule || !provider.health().configured) return;
         // Keep this private preview below the provider polling budget.
         if (await db.matches.countDocuments({ state: { $in: LIVE } }, { ...opt, limit: 6 }) >= 6) return;
-        const queued = await db.seats.find({ state: 'queued', 'profile.playerId': { $type: 'string' }, expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
+        const modeFilter = mode === TRIPLE_DRAFT ? { $in: [TRIPLE_DRAFT, null] } : mode;
+        const queued = await db.seats.find({ mode: modeFilter, state: 'queued', 'profile.playerId': { $type: 'string' }, expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
         const picked = choosePair(queued, now);
         if (!picked) return;
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
@@ -137,21 +148,22 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const date = new Date(now), deadline = new Date(now + 45_000), matchId = randomUUID();
         const recentPairCount = await db.matches.countDocuments({ 'players.id': { $all: players.map(p => p.id) },
             state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
-        await db.matches.insertOne({ _id: matchId, provider: provider.id, mode: provider.mode, entry: 'free', state: 'ready', players, ready: [],
-            hostId: players[0].id, rule: policy.rule, createdAt: date, updatedAt: date, deadline, nextCheck: deadline, attempts: 0,
+        await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: 'free', state: 'ready', players, ready: [],
+            hostId: players[0].id, rule, createdAt: date, updatedAt: date, deadline, nextCheck: deadline, attempts: 0,
             risk: recentPairCount >= 3 ? ['repeated_pair'] : [], audit: [{ state: 'ready', at: date }] }, opt);
         await db.seats.updateMany({ _id: { $in: players.map(p => p.id) } }, { $set: { state: 'matched', matchId } }, opt);
     }
 
-    async function snapshot(actor, roomId) {
+    async function snapshot(actor, roomId, mode = TRIPLE_DRAFT) {
         if (roomId != null && (typeof roomId !== 'string' || !roomPattern.test(roomId))) throw blocked();
         const db = await prepare();
         const participant = { 'players.id': actor.id };
+        const modeParticipant = { ...participant, mode: mode === TRIPLE_DRAFT ? { $in: [TRIPLE_DRAFT, null] } : mode, practice: { $ne: true } };
         const [link, seat, history, settings, stats, requestedRoom] = await Promise.all([
             db.links.findOne({ _id: actor.id }), db.seats.findOne({ _id: actor.id }),
-            db.matches.find({ ...participant, state: { $nin: LIVE } }).sort({ createdAt: -1 }).limit(30).toArray(),
+            db.matches.find({ ...modeParticipant, state: { $nin: LIVE } }).sort({ createdAt: -1 }).limit(30).toArray(),
             db.control.findOne({ _id: 'control' }),
-            db.matches.aggregate([{ $match: { ...participant, state: 'completed' } }, { $group: { _id: '$result.winnerId', count: { $sum: 1 } } }]).toArray(),
+            db.matches.aggregate([{ $match: { ...modeParticipant, state: 'completed' } }, { $group: { _id: '$result.winnerId', count: { $sum: 1 } } }]).toArray(),
             roomId ? db.matches.findOne({ ...participant, _id: roomId }) : null,
         ]);
         if (roomId && !requestedRoom) throw blocked();
@@ -161,9 +173,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const losses = stats.reduce((sum, row) => sum + row.count, 0) - wins - draws;
         const health = provider.health();
         return { self: actor.id, admin: actor.admin, profile: link?.active ? { ...link.profile, linkedAt: link.linkedAt || link.createdAt } : null,
-            canQueue: !settings.paused && !!policy.rule && health.configured,
-            paused: settings.paused, ruleReady: !!policy.rule, configured: health.configured,
-            realStakes: false, queue: seat?.state === 'queued' ? { joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
+            canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
+            paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
+            realStakes: false, queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
             match: publicMatch(requestedRoom || match), serverNow: new Date(clock()), history: history.map(publicMatch), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
@@ -191,17 +203,21 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
     }
 
-    async function enqueue(actor, entry) {
+    async function enqueue(actor, entry, mode = TRIPLE_DRAFT) {
         if (entry !== 'free') throw externalError(403, 'SOL battles are not available.');
         await transaction(async (db, opt, settings) => {
-            if (settings.paused || !policy.rule || !provider.health().configured) throw externalError(503, 'Private Triple Draft matchmaking is not enabled.');
-            if (await db.seats.findOne({ _id: actor.id }, opt)) return;
+            if (settings.paused || !policy.rules[mode] || !provider.health().configured) throw externalError(503, 'Private matchmaking for this mode is not enabled.');
+            const existing = await db.seats.findOne({ _id: actor.id }, opt);
+            if (existing) {
+                if ((existing.mode || TRIPLE_DRAFT) !== mode) throw conflict('Leave the other Clash Royale queue first.');
+                return;
+            }
             const link = await db.links.findOne({ _id: actor.id, active: true }, opt);
             if (!link || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
             if (!link.profile.playerId) throw conflict('Add your Supercell Player ID before joining the queue.');
             const now = clock();
-            await db.seats.insertOne({ _id: actor.id, state: 'queued', profile: link.profile, joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
-            await pair(db, opt, settings, now);
+            await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile, joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
+            await pair(db, opt, settings, now, mode);
         });
     }
 
@@ -291,7 +307,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (await db.seats.findOne({ state: 'queued' }, { projection: { _id: 1 } })) await transaction(async (db, opt, settings) => {
                 const now = clock();
                 await db.seats.deleteMany({ state: 'queued', expiresAt: { $lte: new Date(now) } }, opt);
-                await pair(db, opt, settings, now);
+                for (const mode of Object.keys(policy.rules)) await pair(db, opt, settings, now, mode);
             });
             await processMatch();
         } finally { busy = false; }
@@ -314,7 +330,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 try { return res.json(await run(req, req.externalActor)); }
                 catch (error) { return res.status(error.status || 503).json({ code: typeof error.code === 'string' ? error.code : 'EXTERNAL_GAMES_UNAVAILABLE', message: error.status ? error.message : 'Private matchmaking is temporarily unavailable.' }); }
             });
-        route('get', '/state', (req, actor) => snapshot(actor, req.query.room), { limit: 180 });
+        route('get', '/state', (req, actor) => snapshot(actor, req.query.room, clashMode(req.query.mode)), { limit: 180 });
         route('post', '/profile', req => provider.profile(normalizeTag(req.body?.tag)), { limit: 12 });
         route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag), req.body?.playerId), { limit: 6 });
         route('post', '/unlink', (_req, actor) => transaction(async (db, opt) => {
@@ -324,7 +340,11 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (result.modifiedCount) await auditEvent(db, opt, actor.id, 'unlinked');
             return { ok: true };
         }), { limit: 6 });
-        route('post', '/queue', async (req, actor) => { await enqueue(actor, req.body?.entry); return snapshot(actor); }, { limit: 12 });
+        route('post', '/queue', async (req, actor) => {
+            const mode = clashMode(req.body?.mode);
+            await enqueue(actor, req.body?.entry, mode);
+            return snapshot(actor, undefined, mode);
+        }, { limit: 12 });
         route('delete', '/queue', async (_req, actor) => {
             await transaction(async (db, opt) => {
                 if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();

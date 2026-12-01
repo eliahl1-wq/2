@@ -13,6 +13,8 @@ External Games adds a private, no-prize Clash Royale Triple Draft 1v1 workflow. 
 
 ## Validating a live Triple Draft match
 
+Classic 1v1 is a separate private queue. Set `CLASH_ROYALE_CLASSIC_1V1_RULE` to the exact tuple observed for a **Classic 1v1 Friendly Battle**, not a public ladder match. The **Solo test** on its lobby is admin-only and reads the linked profile’s own log before and after a public 1v1. It is not a match in the Arenifi queue and does not create a result.
+
 The old `CLASH_ROYALE_VERIFY_TOKEN_ENABLED` setting is no longer used and can be removed.
 
 1. In the lobby’s **Connect Clash Royale** card, enter the public player tag, check the profile preview, add the **Supercell Player ID** shown on the player profile and select **Connect account**. An existing linked account can add or edit the ID without looking up its tag again. The match room shows the opponent’s Player ID for copying into Clash Royale’s Add Friend flow. Arenifi does not verify account ownership; use this only for trusted private testers. A tag stays pinned to its Arenifi account even when the link is disconnected.

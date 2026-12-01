@@ -67,6 +67,9 @@ test('skill band expands and terminal/active cancellation transitions are forbid
     const seat = (id, tag, trophies, at = 0) => ({ _id: id, profile: { tag, trophies }, joinedAt: new Date(at) });
     const first = seat(A, a, 800), second = seat(B, b, 1800);
     assert.equal(choosePair([first, second], 5000), null);
+    assert.equal(choosePair([first, { ...second, mode: 'classic-1v1' }], 300_000), null);
+    assert.deepEqual(choosePair([{ ...first, mode: 'classic-1v1' }, { ...second, mode: 'classic-1v1' }], 300_000)
+        .map(row => row._id), [A, B]);
     assert.deepEqual(choosePair([first, seat(C, a, 810), second], 30_000), [first, second]);
     assert.throws(() => nextMatchState({ state: 'battle', audit: [] }, 'cancelled', 1));
     assert.throws(() => nextMatchState({ state: 'completed', audit: [] }, 'completed', 1));
