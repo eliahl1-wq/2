@@ -64,41 +64,32 @@ export function mergeEvidence(previous, logs, match) {
     return { evidence, ambiguous: evidence.length > 1 || evidence.some(row => row.conflict) };
 }
 
-const verificationDenialReasons = new Set([
-    'accessDenied',
-    'accessDenied.invalidIp',
-    'accessDenied.invalidToken',
-    'accessDenied.missingToken',
-    'accessDenied.insufficientPermissions',
-]);
-
-export function createClashRoyaleAdapter({ apiKey, tokenVerification = false, fetchImpl = fetch, clock = Date.now, sleep = delay, timeoutMs = 5000, warn = console.warn } = {}) {
+export function createClashRoyaleAdapter({ apiKey, fetchImpl = fetch, clock = Date.now, sleep = delay, timeoutMs = 5000 } = {}) {
     const cache = new Map(), pending = new Map();
     let active = 0, cooldownUntil = 0, recent = [];
     let health = { status: 'not_checked', at: null };
     const unavailable = (code = 'PROVIDER_BUSY') => externalError(503, 'Clash Royale API is not available right now.', code);
-    async function request(path, { body, ttl = 0 } = {}) {
+    async function request(path, { ttl = 0 } = {}) {
         if (!apiKey) throw unavailable('PROVIDER_NOT_CONFIGURED');
         const cached = cache.get(path);
-        if (!body && ttl && cached?.until > clock()) return cached.value;
-        if (!body && pending.has(path)) return pending.get(path);
+        if (ttl && cached?.until > clock()) return cached.value;
+        if (pending.has(path)) return pending.get(path);
         if (active >= 8 || clock() < cooldownUntil) throw unavailable();
         active++;
         const work = (async () => {
             try {
-                for (let attempt = 0; attempt < (body ? 1 : 2); attempt++) {
+                for (let attempt = 0; attempt < 2; attempt++) {
                     recent = recent.filter(at => clock() - at < 60_000);
                     if (recent.length >= 90 || clock() < cooldownUntil) throw unavailable();
                     recent.push(clock());
                     let response;
                     try {
                         response = await fetchImpl(`https://api.clashroyale.com/v1${path}`, {
-                            method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
-                            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
-                            ...(body ? { body: JSON.stringify(body) } : {}),
+                            method: 'GET', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+                            headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
                         });
                     } catch {
-                        if (!body && attempt === 0) { await sleep(250); continue; }
+                        if (attempt === 0) { await sleep(250); continue; }
                         throw unavailable('PROVIDER_TIMEOUT');
                     }
                     if (response.status === 429) {
@@ -106,22 +97,14 @@ export function createClashRoyaleAdapter({ apiKey, tokenVerification = false, fe
                         cooldownUntil = clock() + Math.min(120, Math.max(5, retry || 15)) * 1000;
                         throw unavailable('PROVIDER_RATE_LIMIT');
                     }
-                    if (response.status >= 500 && !body && attempt === 0) { await sleep(250); continue; }
-                    if (response.status === 401 || response.status === 403) {
-                        if (body) {
-                            const details = await response.json().catch(() => null);
-                            // Never log provider messages or arbitrary reason strings: they may contain credentials or identifiers.
-                            const reason = verificationDenialReasons.has(details?.reason) ? details.reason : 'unspecified';
-                            warn(`[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=${response.status} providerReason=${reason}`);
-                        }
-                        throw unavailable(body ? 'VERIFY_TOKEN_ACCESS_DENIED' : 'PROVIDER_ACCESS_DENIED');
-                    }
-                    if (response.status === 404 && !body) throw externalError(404, 'Clash Royale account or battle log was not found.', 'PROVIDER_NOT_FOUND');
+                    if (response.status >= 500 && attempt === 0) { await sleep(250); continue; }
+                    if (response.status === 401 || response.status === 403) throw unavailable('PROVIDER_ACCESS_DENIED');
+                    if (response.status === 404) throw externalError(404, 'Clash Royale account or battle log was not found.', 'PROVIDER_NOT_FOUND');
                     if (!response.ok) throw unavailable('PROVIDER_REJECTED_REQUEST');
                     const value = await response.json().catch(() => null);
                     if (!value || typeof value !== 'object') throw unavailable('PROVIDER_BAD_RESPONSE');
                     health = { status: 'ok', at: new Date(clock()) };
-                    if (!body && ttl) {
+                    if (ttl) {
                         if (cache.size >= 256) cache.delete(cache.keys().next().value);
                         cache.set(path, { value, until: clock() + ttl });
                     }
@@ -130,27 +113,20 @@ export function createClashRoyaleAdapter({ apiKey, tokenVerification = false, fe
             } catch (error) {
                 health = { status: error.code || 'PROVIDER_ERROR', at: new Date(clock()) };
                 throw error.status ? error : unavailable('PROVIDER_ERROR');
-            } finally { active--; if (!body) pending.delete(path); }
+            } finally { active--; pending.delete(path); }
         })();
-        if (!body) pending.set(path, work);
+        pending.set(path, work);
         return work;
     }
     const playerPath = tag => '/players/' + encodeURIComponent(normalizeTag(tag));
     return {
         id: 'clash-royale', mode: 'triple-draft',
         normalizeBattle, mergeEvidence,
-        health: () => ({ ...health, configured: !!apiKey, tokenVerification }),
+        health: () => ({ ...health, configured: !!apiKey }),
         async profile(tag, { fresh = false } = {}) {
             const row = await request(playerPath(tag), { ttl: fresh ? 0 : 30_000 });
             if (row.tag !== normalizeTag(tag) || typeof row.name !== 'string' || !Number.isSafeInteger(row.trophies) || row.trophies < 0) throw unavailable('PROVIDER_BAD_PROFILE');
             return { tag: row.tag, name: row.name.slice(0, 48), trophies: row.trophies, clan: typeof row.clan?.name === 'string' ? row.clan.name.slice(0, 48) : null };
-        },
-        async proveOwnership(tag, token) {
-            if (!tokenVerification) throw unavailable('VERIFY_TOKEN_NOT_ENABLED');
-            if (typeof token !== 'string' || !/^[a-z0-9]{4,64}$/i.test(token)) throw externalError(400, 'Enter the in-game API token, not your Supercell ID credentials.');
-            const row = await request(playerPath(tag) + '/verifytoken', { body: { token } });
-            if (row.status === 'invalid') throw externalError(422, 'The in-game API token was rejected.', 'TOKEN_REJECTED');
-            if (row.status !== 'ok' || (row.tag != null && row.tag !== normalizeTag(tag))) throw unavailable('VERIFY_TOKEN_BAD_RESPONSE');
         },
         async battles(tag) {
             const rows = await request(playerPath(tag) + '/battlelog');

@@ -72,30 +72,27 @@ test('skill band expands and terminal/active cancellation transitions are forbid
     assert.throws(() => nextMatchState({ state: 'completed', audit: [] }, 'completed', 1));
 });
 
-test('provider client uses fixed official origin, coalesces GETs, and does not cache proof', async () => {
+test('provider client only reads from the fixed official origin and supports fresh profile reads', async () => {
     const calls = [];
-    const api = createClashRoyaleAdapter({ apiKey: 'fixture-key', tokenVerification: true, fetchImpl: async (url, init) => {
+    const api = createClashRoyaleAdapter({ apiKey: 'fixture-key', fetchImpl: async (url, init) => {
         calls.push({ url, init });
-        return init.method === 'POST' ? json({ status: 'ok' }) : json({ tag: a, name: 'A', trophies: 800, clan: { name: 'Clan' } });
+        return json({ tag: a, name: 'A', trophies: 800, clan: { name: 'Clan' } });
     } });
     const [first, second] = await Promise.all([api.profile(a), api.profile(a)]);
     assert.deepEqual(first, second);
     await api.profile(a);
-    await api.proveOwnership(a, 'testtoken'); await api.proveOwnership(a, 'testtoken');
-    assert.equal(calls.length, 3);
+    await api.profile(a, { fresh: true });
+    assert.equal(calls.length, 2);
     assert.equal(calls[0].url, 'https://api.clashroyale.com/v1/players/%23P0Y');
-    assert.equal(calls[1].url, calls[0].url + '/verifytoken');
+    assert.equal(calls[1].url, calls[0].url);
     assert.equal(calls[1].init.redirect, 'error');
-    assert.deepEqual(JSON.parse(calls[1].init.body), { token: 'testtoken' });
+    assert.ok(calls.every(({ init }) => init.method === 'GET' && init.body === undefined));
     assert.equal(JSON.stringify(api.health()).includes('fixture-key'), false);
 });
 
-test('provider rejects invalid proof, scopes, schema errors and backs off on rate limits', async () => {
-    const create = (response, extra = {}) => createClashRoyaleAdapter({ apiKey: 'fixture', tokenVerification: true,
-        fetchImpl: async () => response(), sleep: async () => {}, warn: () => {}, ...extra });
-    await assert.rejects(create(() => json({ status: 'invalid' })).proveOwnership(a, 'token'), { code: 'TOKEN_REJECTED' });
-    await assert.rejects(create(() => json({ status: 'ok' }), { tokenVerification: false }).proveOwnership(a, 'token'), { code: 'VERIFY_TOKEN_NOT_ENABLED' });
-    await assert.rejects(create(() => json({}, 403)).proveOwnership(a, 'token'), { code: 'VERIFY_TOKEN_ACCESS_DENIED' });
+test('provider rejects denied reads and schema errors and backs off on rate limits', async () => {
+    const create = response => createClashRoyaleAdapter({ apiKey: 'fixture', fetchImpl: async () => response(), sleep: async () => {} });
+    await assert.rejects(create(() => json({}, 403)).profile(a), { code: 'PROVIDER_ACCESS_DENIED' });
     await assert.rejects(create(() => json([{ foo: 'bar' }])).battles(a), { code: 'PROVIDER_BAD_BATTLE_LOG' });
     let attempts = 0;
     const rateLimited = create(() => { attempts++; return json({}, 429, { 'Retry-After': '20' }); });
@@ -107,28 +104,6 @@ test('provider rejects invalid proof, scopes, schema errors and backs off on rat
     assert.equal((await outage.battles(a)).length, 1);
 });
 
-test('verification denial logs only the upstream status and an allowlisted reason', async () => {
-    const logs = [];
-    const responses = [
-        json({ reason: 'accessDenied.invalidIp', message: 'Bearer fixture-key; player #P0Y; token fixturetoken' }, 403),
-        json({ reason: 'unexpected fixturetoken\nforged log', message: '192.0.2.1' }, 401),
-        new Response('<html>fixture-key</html>', { status: 403 }),
-        json({ reason: 'accessDenied.invalidToken' }, 403),
-    ];
-    const api = createClashRoyaleAdapter({
-        apiKey: 'fixture-key', tokenVerification: true, warn: line => logs.push(line),
-        fetchImpl: async () => responses.shift(),
-    });
-    for (let i = 0; i < 3; i++) {
-        await assert.rejects(api.proveOwnership(a, 'fixturetoken'), { status: 503, code: 'VERIFY_TOKEN_ACCESS_DENIED' });
-    }
-    await assert.rejects(api.profile(a, { fresh: true }), { status: 503, code: 'PROVIDER_ACCESS_DENIED' });
-    assert.deepEqual(logs, [
-        '[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=403 providerReason=accessDenied.invalidIp',
-        '[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=401 providerReason=unspecified',
-        '[ClashVerify] VERIFY_TOKEN_ACCESS_DENIED providerStatus=403 providerReason=unspecified',
-    ]);
-});
 
 const users = { [A]: 'admin', [B]: 'tester', [C]: 'ordinary' };
 const User = { findById: id => ({ select: () => ({ lean: async () => users[id] ? { _id: id, username: users[id] } : null }) }),
@@ -197,9 +172,9 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
     const db = client.db('external_test_' + randomUUID().replaceAll('-', ''));
     const connection = { db, readyState: 1, getClient: () => client };
     let now = dates.start, logs = {};
-    const provider = createClashRoyaleAdapter({ apiKey: 'fixture', tokenVerification: true, clock: () => now, fetchImpl: async (url, init) => {
+    const provider = createClashRoyaleAdapter({ apiKey: 'fixture', clock: () => now, fetchImpl: async (url, init) => {
+        assert.equal(init.method, 'GET');
         const tag = decodeURIComponent(url.match(/players\/([^/]+)/)[1]);
-        if (url.endsWith('verifytoken')) return json({ status: JSON.parse(init.body).token === 'validtoken' ? 'ok' : 'invalid' });
         if (url.endsWith('battlelog')) return json(logs[tag] || []);
         return json({ tag, name: tag, trophies: 1000 });
     } });
@@ -208,10 +183,10 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
     try {
         const service = build({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
         await withHttp(service, async call => {
-            const link = (id, tag, token = 'validtoken') => call(id, '/link', 'POST', { tag, token });
+            const link = (id, tag) => call(id, '/link', 'POST', { tag });
             assert.equal((await link(B, b)).status, 404);
             assert.equal((await call(A, '/admin/access', 'POST', { username: 'tester', active: true })).status, 200);
-            assert.equal((await link(A, a, 'badtoken')).status, 422);
+            assert.equal((await link(A, '#INVALID')).status, 400);
             assert.equal((await link(A, a)).status, 200);
             assert.equal((await link(B, a)).status, 409);
             assert.equal((await link(B, b)).status, 200);
