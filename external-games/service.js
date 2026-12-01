@@ -43,7 +43,7 @@ export function choosePair(seats, now) {
 
 export function createExternalGames({ connection, User, isAdmin, env = process.env, clock = Date.now, adapter } = {}) {
     const policy = getExternalPolicy(env);
-    const provider = adapter || createClashRoyaleAdapter({ apiKey: env.CLASH_ROYALE_API_KEY, tokenVerification: bool(env.CLASH_ROYALE_VERIFY_TOKEN_ENABLED) });
+    const provider = adapter || createClashRoyaleAdapter({ apiKey: env.CLASH_ROYALE_API_KEY });
     const windowMs = 12 * MIN, resultGraceMs = 2 * MIN, recoveryMs = 5 * MIN;
     let initialized;
     function prepare() {
@@ -100,7 +100,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         for (const player of players) {
             const actor = await identity(player.id, opt);
             const link = await db.links.findOne({ _id: player.id, active: true, 'profile.tag': player.tag }, opt);
-            if (!actor || !link || +link.verifiedAt < clock() - 30 * 24 * 60 * MIN) return false;
+            if (!actor || !link) return false;
         }
         return true;
     }
@@ -120,7 +120,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     }
 
     async function pair(db, opt, settings, now) {
-        if (settings.paused || !policy.rule || !provider.health().configured || !provider.health().tokenVerification) return;
+        if (settings.paused || !policy.rule || !provider.health().configured) return;
         // Keep this private preview below the provider polling budget.
         if (await db.matches.countDocuments({ state: { $in: LIVE } }, { ...opt, limit: 6 }) >= 6) return;
         const queued = await db.seats.find({ state: 'queued', expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
@@ -129,7 +129,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
         if (await db.matches.findOne({ state: { $in: LIVE }, 'players.tag': { $in: players.map(p => p.tag) } }, opt)) return;
         if (!await eligiblePlayers(players, db, opt)) {
-            // Don't leave a revoked or unverified account blocking the front of the queue.
+            // Don't leave a revoked or unlinked account blocking the front of the queue.
             for (const player of players) if (!await eligiblePlayers([player], db, opt)) await db.seats.deleteOne({ _id: player.id }, opt);
             return;
         }
@@ -159,30 +159,29 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const draws = stats.find(row => row._id === null)?.count || 0;
         const losses = stats.reduce((sum, row) => sum + row.count, 0) - wins - draws;
         const health = provider.health();
-        return { self: actor.id, admin: actor.admin, profile: link?.active ? { ...link.profile, verifiedAt: link.verifiedAt } : null,
-            canQueue: !settings.paused && !!policy.rule && health.configured && health.tokenVerification,
-            paused: settings.paused, ruleReady: !!policy.rule, configured: health.configured, tokenVerification: health.tokenVerification,
+        return { self: actor.id, admin: actor.admin, profile: link?.active ? { ...link.profile, linkedAt: link.linkedAt || link.createdAt } : null,
+            canQueue: !settings.paused && !!policy.rule && health.configured,
+            paused: settings.paused, ruleReady: !!policy.rule, configured: health.configured,
             realStakes: false, queue: seat?.state === 'queued' ? { joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
             match: publicMatch(requestedRoom || match), serverNow: new Date(clock()), history: history.map(publicMatch), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
-    async function linkAccount(actor, tag, token) {
+    async function linkAccount(actor, tag) {
         const db = await prepare();
         const [existing, seat] = await Promise.all([db.links.findOne({ _id: actor.id }), db.seats.findOne({ _id: actor.id })]);
-        if (seat) throw conflict('Leave matchmaking before changing account verification.');
+        if (seat) throw conflict('Leave matchmaking before changing your linked account.');
         if (existing && existing.profile.tag !== tag) throw conflict('This Arenifi account already has a permanent player tag.');
-        await provider.proveOwnership(tag, token);
         const profile = await provider.profile(tag, { fresh: true });
         try {
             return await transaction(async (db, opt) => {
                 if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
-                if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before changing account verification.');
+                if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before changing your linked account.');
                 const latest = await db.links.findOne({ _id: actor.id }, opt);
                 if (latest && latest.profile.tag !== tag) throw conflict('This Arenifi account already has a permanent player tag.');
-                const verifiedAt = new Date(clock());
-                await db.links.updateOne({ _id: actor.id }, { $set: { profile, active: true, verifiedAt }, $setOnInsert: { createdAt: verifiedAt } }, { ...opt, upsert: true });
-                await auditEvent(db, opt, actor.id, latest ? 'reverified' : 'linked', { tag });
-                return { ...profile, verifiedAt };
+                const linkedAt = new Date(clock());
+                await db.links.updateOne({ _id: actor.id }, { $set: { profile, active: true, linkedAt }, $setOnInsert: { createdAt: linkedAt } }, { ...opt, upsert: true });
+                await auditEvent(db, opt, actor.id, latest ? 'relinked' : 'linked', { tag });
+                return { ...profile, linkedAt };
             });
         } catch (error) {
             if (error.code === 11000) throw conflict('This Clash Royale account is already associated with another Arenifi account.');
@@ -193,10 +192,10 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     async function enqueue(actor, entry) {
         if (entry !== 'free') throw externalError(403, 'SOL battles are not available.');
         await transaction(async (db, opt, settings) => {
-            if (settings.paused || !policy.rule || !provider.health().configured || !provider.health().tokenVerification) throw externalError(503, 'Private Triple Draft matchmaking is not enabled.');
+            if (settings.paused || !policy.rule || !provider.health().configured) throw externalError(503, 'Private Triple Draft matchmaking is not enabled.');
             if (await db.seats.findOne({ _id: actor.id }, opt)) return;
             const link = await db.links.findOne({ _id: actor.id, active: true }, opt);
-            if (!link || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Verify your Clash Royale account first.');
+            if (!link || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
             const now = clock();
             await db.seats.insertOne({ _id: actor.id, state: 'queued', profile: link.profile, joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
             await pair(db, opt, settings, now);
@@ -314,7 +313,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             });
         route('get', '/state', (req, actor) => snapshot(actor, req.query.room), { limit: 180 });
         route('post', '/profile', req => provider.profile(normalizeTag(req.body?.tag)), { limit: 12 });
-        route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag), req.body?.token), { limit: 6 });
+        route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag)), { limit: 6 });
         route('post', '/unlink', (_req, actor) => transaction(async (db, opt) => {
             if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
             if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before disconnecting.');
@@ -369,7 +368,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const [matches, queued, links, audit, settings] = await Promise.all([
                 db.matches.find({ ...(state ? { state } : {}), ...(userId ? { 'players.id': userId } : {}) }).sort({ createdAt: -1 }).limit(40).toArray(),
                 db.seats.find({ state: 'queued', ...(userId ? { _id: userId } : {}) }).sort({ joinedAt: 1 }).limit(40).toArray(),
-                db.links.find(userId ? { _id: userId } : {}).sort({ verifiedAt: -1 }).limit(40).toArray(),
+                db.links.find(userId ? { _id: userId } : {}).sort({ createdAt: -1 }).limit(40).toArray(),
                 db.audit.find(userId ? { id: userId } : {}).sort({ at: -1 }).limit(40).toArray(), db.control.findOne({ _id: 'control' }),
             ]);
             return { matches, queued, links, audit, paused: settings.paused, provider: provider.health(), realStakes: false, realStakesRequested: policy.realStakesRequested };
