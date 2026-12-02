@@ -1,0 +1,73 @@
+import { randomUUID } from 'node:crypto';
+import bs58 from 'bs58';
+import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import { clashFundingMemo, inspectClashEscrowFunding } from './sol-escrow-funding.js';
+import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
+import { quoteClashStake } from './sol-settlement-plan.js';
+
+const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
+
+export function createClashPaidRuntime({ env, rpc, walletFor }) {
+    if (env.DEV_FREE_PLAY === 'true') return null;
+    const accounts = new Map((env.CLASH_ROYALE_PAID_ACCOUNTS || '').split(',').map(entry => entry.trim().split(':'))
+        .filter(([id, tag]) => /^[a-f0-9]{24}$/.test(id) && /^#[0289PYLQGRJCUV]{3,15}$/.test(tag)));
+    const tiers = [...new Set((env.CLASH_ROYALE_PAID_STAKES_LAMPORTS || '').split(',').map(Number))].filter(value =>
+        Number.isSafeInteger(value) && value >= 1_000_000 && value <= 1_000_000_000).sort((a, b) => a - b).slice(0, 4)
+        .map(stake => quoteClashStake(stake)).filter(quote => quote.payoutLamports > quote.stakeLamports);
+    const admissionEnabled = env.CLASH_ROYALE_REAL_STAKES_ENABLED === 'true' && tiers.length > 0
+        && accounts.size >= 2 && new Set(accounts.values()).size === accounts.size;
+    let escrow, feePayer, vault;
+    try {
+        escrow = Keypair.fromSecretKey(bs58.decode(env.CLASH_ROYALE_ESCROW_SECRET || ''));
+        feePayer = Keypair.fromSecretKey(bs58.decode(env.CLASH_ROYALE_FEE_PAYER_SECRET || ''));
+        vault = new PublicKey(env.OWNER_VAULT_ADDRESS);
+        if (escrow.publicKey.equals(feePayer.publicKey) || escrow.publicKey.equals(vault) || feePayer.publicKey.equals(vault)) return null;
+    } catch { return null; }
+    const escrowAddress = escrow.publicKey.toBase58();
+    const allowed = (id, tag) => !!tag && accounts.get(id) === tag;
+    return {
+        admissionEnabled, tiers, allowed, escrowAddress, feePayerAddress: feePayer.publicKey.toBase58(),
+        async prepareFunding(match, playerId, now) {
+            const wallet = await walletFor(playerId);
+            if (!wallet || wallet.publicKey.equals(escrow.publicKey) || wallet.publicKey.equals(feePayer.publicKey) || wallet.publicKey.equals(vault)) return null;
+            const amountLamports = match.quote.stakeLamports;
+            const [balance, reserve, networkFees, latest, escrowAccount] = await Promise.all([
+                rpc.getBalance(wallet.publicKey, 'confirmed'), rpc.getMinimumBalanceForRentExemption(0),
+                rpc.getBalance(feePayer.publicKey, 'confirmed'), rpc.getLatestBlockhash('confirmed'),
+                rpc.getAccountInfo(escrow.publicKey, 'finalized'),
+            ]);
+            if (balance < amountLamports + reserve || networkFees < reserve + 25_000 || !escrowAccount?.owner.equals(SystemProgram.programId)
+                || escrowAccount.data.length !== 0 || escrowAccount.lamports < reserve) return null;
+            const intent = { matchId: match._id, playerId, source: wallet.publicKey.toBase58(), escrow: escrowAddress, amountLamports,
+                nonce: randomUUID(), startsAtSeconds: Math.floor(now / 1000) - 5, expiresAtSeconds: Math.ceil(+match.deadline / 1000) + 600 };
+            const tx = new Transaction({ feePayer: feePayer.publicKey, ...latest }).add(
+                SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: escrow.publicKey, lamports: amountLamports }),
+                new TransactionInstruction({ keys: [], programId: MEMO, data: Buffer.from(clashFundingMemo(intent)) }),
+            );
+            tx.sign(feePayer, wallet);
+            return { state: 'pending', intent, signature: bs58.encode(tx.signature), wire: tx.serialize().toString('base64'),
+                lastValidBlockHeight: latest.lastValidBlockHeight };
+        },
+        async reconcileFunding(attempt, maySend) {
+            const { signature, intent, lastValidBlockHeight } = attempt;
+            if (intent.escrow !== escrowAddress) return { state: 'review' };
+            const status = (await rpc.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
+            if (status?.confirmationStatus === 'finalized') {
+                if (status.err) return { state: 'failed' };
+                const verified = await inspectClashEscrowFunding({ rpc, intent, signature });
+                if (verified.status === 'confirmed') return { state: 'confirmed', hold: verified.hold };
+                return { state: verified.status };
+            }
+            if (!status && await rpc.getBlockHeight('finalized') > lastValidBlockHeight) return { state: 'review' };
+            if (!status && maySend) {
+                // Skip preflight so an insufficient balance can be recorded as a
+                // definitive failed transaction rather than retried with a new signature.
+                const returned = await rpc.sendRawTransaction(Buffer.from(attempt.wire, 'base64'), { skipPreflight: true, maxRetries: 0 });
+                if (returned !== signature) throw new Error('RPC returned an unexpected stake signature.');
+            }
+            return { state: 'pending' };
+        },
+        disbursement: journal => createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }),
+        platformVault: vault.toBase58(),
+    };
+}

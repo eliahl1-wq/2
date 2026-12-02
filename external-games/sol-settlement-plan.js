@@ -21,13 +21,19 @@ export function planClashSettlement({ matchId, playerIds, quote, holds, state, r
         || playerIds.some(id => typeof id !== 'string' || !id) || new Set(playerIds).size !== 2) throw new TypeError('Expected a match with two different players.');
     if (!Number.isSafeInteger(quote?.feeBps)) throw new TypeError('Expected the fee rate locked at entry.');
     const { stakeLamports, feeLamports, payoutLamports } = quoteClashStake(quote.stakeLamports, quote.feeBps);
+    const settlementKey = `clash:${matchId}`;
+    const plan = transfers => ({ status: 'planned', settlementKey, transfers });
+    if (state === 'unfunded_refund' && Array.isArray(holds) && holds.length === 1) {
+        const hold = holds[0];
+        if (hold?.matchId !== matchId || !playerIds.includes(hold.playerId) || hold.state !== 'confirmed'
+            || hold.amountLamports !== stakeLamports || typeof hold.reference !== 'string' || !hold.reference) return pending('custody_not_confirmed');
+        return plan([{ key: `${settlementKey}:partial-refund`, kind: 'refund', recipientId: hold.playerId, amountLamports: stakeLamports }]);
+    }
     if (!Array.isArray(holds) || holds.length !== 2 || !playerIds.every(id => holds.some(hold => hold?.playerId === id
         && hold.matchId === matchId && hold.state === 'confirmed' && hold.amountLamports === stakeLamports
         && typeof hold.reference === 'string' && hold.reference.length > 0))
         || holds[0].reference === holds[1].reference) return pending('custody_not_confirmed');
 
-    const settlementKey = `clash:${matchId}`;
-    const plan = transfers => ({ status: 'planned', settlementKey, transfers });
     const refund = () => plan([...playerIds].sort().map((recipientId, index) => ({
         key: `${settlementKey}:refund:${index}`, kind: 'refund', recipientId, amountLamports: stakeLamports,
     })));

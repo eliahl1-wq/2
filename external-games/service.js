@@ -58,7 +58,8 @@ export function choosePair(seats, now, { requireTrophyBand = true } = {}) {
         let fallback;
         for (let j = i + 1; j < seats.length; j++) {
             const b = seats[j];
-            if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)) continue;
+            if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)
+                || (a.stakeLamports || 0) !== (b.stakeLamports || 0)) continue;
             if (!requireTrophyBand || Math.abs(a.profile.trophies - b.profile.trophies) <= PREFERRED_TROPHY_GAP) return [a, b];
             if (now - Math.min(+a.joinedAt, +b.joinedAt) >= TROPHY_FALLBACK_MS) fallback ??= b;
         }
@@ -73,7 +74,7 @@ export function resultConfirmation(match, consistent, now) {
     return { confirmedAt, ready: Boolean(consistent && now >= finalizeAfter) };
 }
 
-export function createExternalGames({ connection, User, isAdmin, env = process.env, clock = Date.now, adapter } = {}) {
+export function createExternalGames({ connection, User, isAdmin, env = process.env, clock = Date.now, adapter, payments } = {}) {
     const policy = getExternalPolicy(env);
     const provider = adapter || createClashRoyaleAdapter({ apiKey: env.CLASH_ROYALE_API_KEY });
     const recoveryMs = 5 * MIN;
@@ -89,17 +90,20 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const control = db.collection('external_game_control');
             const audit = db.collection('external_game_audit');
             const access = db.collection('external_game_access');
+            const journal = payments ? db.collection('external_game_sol_journal') : null;
             await Promise.all([
                 privateLinks.createIndex({ 'profile.tag': 1 }, { unique: true }),
                 seats.createIndex({ state: 1, joinedAt: 1 }),
                 matches.createIndex({ fingerprint: 1 }, { unique: true, partialFilterExpression: { fingerprint: { $type: 'string' } } }),
                 matches.createIndex({ state: 1, nextCheck: 1 }),
                 matches.createIndex({ 'players.id': 1, createdAt: -1 }),
+                ...(payments ? [matches.createIndex({ entry: 1, 'paid.closed': 1, 'paid.nextCheck': 1 }),
+                    journal.createIndex({ signature: 1 }, { unique: true })] : []),
                 audit.createIndex({ at: -1 }),
                 access.createIndex({ active: 1, changedAt: -1 }),
                 control.updateOne({ _id: 'control' }, { $setOnInsert: { paused: false, revision: 0 } }, { upsert: true }),
             ]);
-            return { links, privateLinks, seats, matches, control, audit, access };
+            return { links, privateLinks, seats, matches, control, audit, access, journal };
         })().catch(error => { initialized = null; throw error; });
         return initialized;
     }
@@ -156,13 +160,18 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             friendInvites: (match.friendInvites || []).filter(invite => +invite.expiresAt > now),
             chat: match.chat || [], abortVotes: match.abortVotes || [], canAbort: canAbortRoom(match, now),
         } : null;
+        const paid = match.paid ? { stakeLamports: match.quote.stakeLamports, payoutLamports: match.quote.payoutLamports,
+            feeLamports: match.quote.feeLamports, status: match.paid.status,
+            funding: Object.fromEntries(players.map(p => [p.id, match.paid.funding?.[p.id]?.state || 'unfunded'])) } : undefined;
         return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts,
+            ...(paid && { entry: 'sol', paid }),
             startVotes: match.startVotes || [], resultPending: state === 'battle' && Boolean(match.confirmedAt),
             resultSeen: state === 'battle' && Boolean(match.evidence?.length), practice: !!practice, ...(room && { room }) };
     }
 
     async function finish(db, opt, match, state, reason, extra = {}) {
         const next = { ...nextMatchState(match, state, clock(), reason), ...extra, lease: null, nextCheck: null };
+        if (next.paid) next.paid = { ...next.paid, status: state === 'completed' ? 'awaiting_review' : 'refund_pending', nextCheck: new Date(clock()) };
         delete next.friendInvites;
         delete next.chat;
         delete next.abortVotes;
@@ -180,7 +189,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const queued = await db.seats.find({ mode: modeFilter, state: 'queued', expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
         const busyTags = policy.publicDemo ? new Set((await db.matches.find({ state: { $in: LIVE } }, { ...opt, projection: { 'players.tag': 1 } }).limit(6).toArray())
             .flatMap(match => match.players.map(player => player.tag))) : null;
-        const picked = choosePair(busyTags ? queued.filter(row => !busyTags.has(row.profile.tag)) : queued, now, policy);
+        const available = queued.filter(row => (!busyTags || !busyTags.has(row.profile.tag)) && (!row.stakeLamports
+            || (payments?.admissionEnabled && payments.allowed(row._id, row.profile.tag) && payments.tiers.some(t => t.stakeLamports === row.stakeLamports))));
+        const picked = choosePair(available, now, policy);
         if (!picked) return;
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
         if (await db.matches.findOne({ state: { $in: LIVE }, 'players.tag': { $in: players.map(p => p.tag) } }, opt)) return;
@@ -192,7 +203,12 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const date = new Date(now), deadline = new Date(now + ROOM_SETUP_MS), matchId = randomUUID();
         const recentPairCount = await db.matches.countDocuments({ 'players.id': { $all: players.map(p => p.id) },
             state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
-        await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: 'free', state: 'ready', players, joined: [], ready: [],
+        const quote = picked[0].stakeLamports ? payments?.tiers.find(t => t.stakeLamports === picked[0].stakeLamports) : null;
+        if (picked[0].stakeLamports && !quote) return;
+        const paid = quote ? { status: 'funding', closed: false, funding: {}, nextCheck: date,
+            escrow: payments.escrowAddress, feePayer: payments.feePayerAddress, vault: payments.platformVault } : null;
+        await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: paid ? 'sol' : 'free', state: 'ready', players, joined: [], ready: [],
+            ...(paid && { paid, quote }),
             hostId: players[0].id, rule, createdAt: date, updatedAt: date, deadline, nextCheck: deadline, attempts: 0,
             risk: recentPairCount >= 3 ? ['repeated_pair'] : [], audit: [{ state: 'ready', at: date }] }, opt);
         await db.seats.updateMany({ _id: { $in: players.map(p => p.id) } }, { $set: { state: 'matched', matchId } }, opt);
@@ -217,10 +233,12 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const losses = stats.reduce((sum, row) => sum + row.count, 0) - wins - draws;
         const health = provider.health();
         const { playerId, ...linkedProfile } = link?.profile || {};
+        const realStakes = !!(payments?.admissionEnabled && link?.active && payments.allowed(actor.id, linkedProfile.tag));
         return { self: actor.id, admin: actor.admin, publicDemo: policy.publicDemo, profile: link?.active ? { ...linkedProfile, linkedAt: link.linkedAt || link.createdAt } : null,
             canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
             paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
-            realStakes: false, queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
+            realStakes, ...(realStakes && { paidTiers: payments.tiers }),
+            queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt, stakeLamports: seat.stakeLamports } : null,
             match: publicMatch(requestedRoom || match, actor.id, !!requestedRoom), serverNow: new Date(clock()), history: history.map(row => publicMatch(row)), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
@@ -247,19 +265,23 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
     }
 
-    async function enqueue(actor, entry, mode = TRIPLE_DRAFT) {
-        if (entry !== 'free') throw externalError(403, 'SOL battles are not available.');
+    async function enqueue(actor, entry, mode = TRIPLE_DRAFT, stakeLamports) {
+        if (entry !== 'free' && !(entry === 'sol' && payments?.admissionEnabled && payments.tiers.some(t => t.stakeLamports === stakeLamports))) throw externalError(403, 'SOL battles are not available.');
+        const stake = entry === 'sol' ? stakeLamports : 0;
         await transaction(async (db, opt, settings) => {
             if (settings.paused || !policy.rules[mode] || !provider.health().configured) throw externalError(503, 'Private matchmaking for this mode is not enabled.');
             const existing = await db.seats.findOne({ _id: actor.id }, opt);
             if (existing) {
                 if ((existing.mode || TRIPLE_DRAFT) !== mode) throw conflict('Leave the other Clash Royale queue first.');
+                if ((existing.stakeLamports || 0) !== stake) throw conflict('Leave your current queue before changing the stake.');
                 return;
             }
             const link = await readLink(db, actor.id, opt);
             if (!link?.active || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
+            if (stake && !payments.allowed(actor.id, link.profile.tag)) throw externalError(403, 'This Clash profile is not approved for SOL matches.');
+            if (stake && await db.matches.findOne({ entry: 'sol', 'players.id': actor.id, 'paid.closed': false }, opt)) throw conflict('Your previous SOL match is still being reconciled.');
             const now = clock();
-            await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile, joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
+            await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile, ...(stake && { stakeLamports: stake }), joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
             await pair(db, opt, settings, now, mode);
         });
     }
@@ -274,6 +296,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (settings.paused) return finish(db, opt, match, 'cancelled', 'matchmaking_paused');
             if (!accept) return updateAbort(db, opt, match, actor.id, true);
             if (match.joined && match.joined.length !== 2) throw conflict('Both players must accept the match before marking ready.');
+            if (match.paid && (!sameCustody(match) || !match.players.every(p => match.paid.funding[p.id]?.state === 'confirmed'))) throw conflict('Both SOL stakes must be confirmed before marking ready.');
             if (match.abortVotes?.length) throw conflict('Resolve the abort request before marking ready.');
             const ready = [...new Set([...match.ready, actor.id])];
             if (ready.length !== 2) {
@@ -311,6 +334,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             }
             const ids = match.players.map(player => player.id);
             if (new Set(ids).size !== 2 || !ids.every(id => match.ready.includes(id))) throw conflict('Both players must mark ready first.');
+            if (match.paid && (!sameCustody(match) || !ids.every(id => match.paid.funding[id]?.state === 'confirmed'))) throw conflict('Both SOL stakes must be confirmed before starting.');
             const startVotes = [...new Set([...(match.startVotes || []), actor.id])].filter(id => ids.includes(id));
             if (!ids.every(id => startVotes.includes(id))) {
                 await db.matches.updateOne({ _id: matchId }, { $set: { startVotes } }, opt);
@@ -426,6 +450,107 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
     }
 
+    function sameCustody(match) {
+        return payments && match.paid.escrow === payments.escrowAddress && match.paid.feePayer === payments.feePayerAddress
+            && match.paid.vault === payments.platformVault;
+    }
+
+    async function fundMatch(actor, matchId, agreedLamports) {
+        if (!payments || !roomPattern.test(matchId)) throw blocked();
+        const db = await prepare();
+        const participant = { _id: matchId, entry: 'sol', 'players.id': actor.id };
+        function validate(match, settings) {
+            if (!match) throw blocked();
+            const player = match.players.find(p => p.id === actor.id);
+            if (!sameCustody(match) || !payments.allowed(actor.id, player.tag) || settings?.paused || match.joined?.length !== 2
+                || match.state !== 'ready' || +match.deadline - clock() < MIN || match.abortVotes?.length
+                || agreedLamports !== match.quote.stakeLamports) throw conflict('This SOL stake can no longer be confirmed.');
+        }
+        const match = await db.matches.findOne(participant, { readConcern: { level: 'majority' } });
+        validate(match);
+        if (match.paid.funding[actor.id]) return { ok: true };
+        const attempt = await payments.prepareFunding(match, actor.id, clock());
+        if (!attempt) throw externalError(409, 'SOL balance or funding wallet is not available for this stake.');
+        return transaction(async (db, opt, settings) => {
+            const latest = await db.matches.findOne(participant, opt);
+            if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
+            validate(latest, settings);
+            if (!latest.paid.funding[actor.id]) await db.matches.updateOne(participant, {
+                $set: { [`paid.funding.${actor.id}`]: attempt, 'paid.nextCheck': new Date(clock()) },
+            }, opt);
+            return { ok: true };
+        });
+    }
+
+    async function reviewPaidMatch(actor, matchId, decision, note) {
+        if (!payments || !roomPattern.test(matchId)) throw blocked();
+        if (!['payout', 'refund'].includes(decision) || typeof note !== 'string' || note.trim().length < 8 || note.length > 300) {
+            throw externalError(400, 'Choose a decision and describe the review (8–300 characters).');
+        }
+        return transaction(async (db, opt) => {
+            const match = await db.matches.findOne({ _id: matchId, entry: 'sol' }, opt);
+            if (!match || !sameCustody(match)) throw blocked();
+            if (match.players.some(p => p.id === actor.id)) throw conflict('A participant cannot review their own SOL match.');
+            if (match.state !== 'completed' || match.paid.status !== 'awaiting_review' || !match.result?.verifiedAt
+                || !match.evidence?.some(row => row.fingerprint === match.fingerprint && row.sources === 3)
+                || match.paid.decision) throw conflict('This SOL match is not awaiting a verified result review.');
+            await db.matches.updateOne({ _id: matchId }, { $set: { 'paid.decision': decision, 'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
+            await auditEvent(db, opt, actor.id, 'sol_result_review', { matchId, decision, note: note.trim() });
+            return { ok: true };
+        });
+    }
+
+    async function processPaid(db) {
+        if (!payments) return;
+        const now = clock();
+        // Move the due time atomically. Duplicate work after a lost lease or
+        // restart may only resend identical bytes, never generate a new debit.
+        const match = await db.matches.findOneAndUpdate({ entry: 'sol', 'paid.closed': false, 'paid.nextCheck': { $lte: new Date(now) } },
+            { $set: { 'paid.nextCheck': new Date(now + 20_000) } },
+            { returnDocument: 'after', sort: { 'paid.nextCheck': 1 }, writeConcern: { w: 'majority' } });
+        if (!match || !sameCustody(match)) return;
+        const filter = { _id: match._id, 'paid.closed': false };
+        for (const [id, attempt] of Object.entries(match.paid.funding)) {
+            if (!['pending', 'review'].includes(attempt.state)) continue;
+            const next = await payments.reconcileFunding(attempt, match.state === 'ready' && now < +match.deadline && !match.abortVotes?.length);
+            if (next.state !== attempt.state && next.state !== 'pending') {
+                await db.matches.updateOne({ ...filter, [`paid.funding.${id}.state`]: attempt.state },
+                    { $set: { [`paid.funding.${id}.state`]: next.state, ...(next.hold && { [`paid.funding.${id}.hold`]: next.hold }) } }, { writeConcern: { w: 'majority' } });
+            }
+        }
+        const current = await db.matches.findOne(filter, { readConcern: { level: 'majority' } });
+        if (!current || LIVE.includes(current.state) || (current.state === 'completed' && !current.paid.decision)) return;
+        const attempts = Object.values(current.paid.funding);
+        if (attempts.some(a => a.state === 'pending' || a.state === 'review')) {
+            if (attempts.some(a => a.state === 'review')) await db.matches.updateOne(filter, { $set: { 'paid.status': 'funding_review' } });
+            return;
+        }
+        const holds = attempts.filter(a => a.state === 'confirmed').map(a => a.hold);
+        if (!holds.length) {
+            await db.matches.updateOne(filter, { $set: { 'paid.closed': true, 'paid.status': 'no_funds' } }, { writeConcern: { w: 'majority' } });
+            return;
+        }
+        const payingWinner = current.state === 'completed' && current.paid.decision === 'payout' && current.result.winnerId !== null;
+        const state = payingWinner ? 'completed' : holds.length === 1 ? 'unfunded_refund' : 'cancelled';
+        const worker = payments.disbursement(db.journal);
+        const record = await worker.prepare({ matchId: current._id, playerIds: current.players.map(p => p.id),
+            quote: current.quote, holds, state, result: payingWinner ? { ...current.result, verifiedByBothLogs: true } : null,
+            payoutWallets: new Map(attempts.map(a => [a.intent.playerId, a.intent.source])), platformVault: current.paid.vault });
+        if (!record._id) return;
+        const update = await worker.reconcile(record._id);
+        if (update.status === 'review') {
+            await db.matches.updateOne(filter, { $set: { 'paid.status': 'settlement_review' } });
+            return;
+        }
+        if (update.status !== 'settled') return;
+        await db.matches.updateOne(filter, { $set: {
+            'paid.closed': true, 'paid.status': payingWinner ? 'settled' : 'refunded',
+            ...(payingWinner && { 'result.settlement': { status: 'settled', recipientId: current.result.winnerId,
+                amountLamports: current.quote.payoutLamports, signature: update.signature } }),
+            'paid.settlementSignature': update.signature,
+        } }, { writeConcern: { w: 'majority' } });
+    }
+
     let busy = false;
     async function tick() {
         if (!policy.enabled || busy || connection.readyState !== 1) return;
@@ -438,6 +563,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 for (const mode of Object.keys(policy.rules)) await pair(db, opt, settings, now, mode);
             });
             await processMatch();
+            await processPaid(db);
         } finally { busy = false; }
     }
 
@@ -478,7 +604,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }), { limit: 6 });
         route('post', '/queue', async (req, actor) => {
             const mode = clashMode(req.body?.mode);
-            await enqueue(actor, req.body?.entry, mode);
+            await enqueue(actor, req.body?.entry, mode, req.body?.stakeLamports);
             return snapshot(actor, undefined, mode);
         }, { limit: 12 });
         route('delete', '/queue', async (_req, actor) => {
@@ -489,6 +615,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             return snapshot(actor);
         }, { limit: 12 });
         route('post', '/matches/:matchId/join', (req, actor) => joinMatch(actor, req.params.matchId), { limit: 12 });
+        route('post', '/matches/:matchId/fund', (req, actor) => fundMatch(actor, req.params.matchId, req.body?.stakeLamports), { limit: 6 });
         route('post', '/matches/:matchId/start', (req, actor) => startMatch(actor, req.params.matchId), { limit: 12 });
         route('post', '/matches/:matchId/ready', async (req, actor) => {
             if (!roomPattern.test(req.params.matchId)) throw blocked();
@@ -530,13 +657,16 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const state = [...LIVE, 'completed', 'disputed', 'cancelled', 'expired'].includes(req.query.state) ? req.query.state : null;
             const userId = idPattern.test(String(req.query.userId || '')) ? String(req.query.userId).toLowerCase() : null;
             const [matches, queued, links, audit, settings] = await Promise.all([
-                db.matches.find({ ...(state ? { state } : {}), ...(userId ? { 'players.id': userId } : {}) }, { projection: { friendInvites: 0, chat: 0 } }).sort({ createdAt: -1 }).limit(40).toArray(),
+                db.matches.find({ ...(state ? { state } : {}), ...(userId ? { 'players.id': userId } : {}),
+                    ...(req.query.paid === 'open' && { entry: 'sol', 'paid.closed': false }) }, { projection: { friendInvites: 0, chat: 0 } }).sort({ createdAt: -1 }).limit(40).toArray(),
                 db.seats.find({ state: 'queued', ...(userId ? { _id: userId } : {}) }).sort({ joinedAt: 1 }).limit(40).toArray(),
                 db.links.find(userId ? { _id: userId } : {}).sort({ createdAt: -1 }).limit(40).toArray(),
                 db.audit.find(userId ? { id: userId } : {}).sort({ at: -1 }).limit(40).toArray(), db.control.findOne({ _id: 'control' }),
             ]);
-            return { matches, queued, links, audit, paused: settings.paused, provider: provider.health(), realStakes: false, realStakesRequested: policy.realStakesRequested };
+            const safeMatches = matches.map(match => !match.paid ? match : { ...match, paid: publicMatch(match).paid });
+            return { matches: safeMatches, queued, links, audit, paused: settings.paused, provider: provider.health(), realStakes: !!payments?.admissionEnabled, realStakesRequested: policy.realStakesRequested };
         }, { admin: true, limit: 20 });
+        route('post', '/admin/matches/:matchId/settlement', (req, actor) => reviewPaidMatch(actor, req.params.matchId, req.body?.decision, req.body?.note), { admin: true, limit: 6 });
         route('post', '/admin/pause', (req, actor) => transaction(async (db, opt) => {
             if (typeof req.body?.paused !== 'boolean') throw externalError(400, 'Invalid pause setting.');
             await db.control.updateOne({ _id: 'control' }, { $set: { paused: req.body.paused } }, opt);

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { createClashRoyaleAdapter, mergeEvidence, normalizeBattle, normalizeTag, parseBattleRule } from './clash-royale.js';
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
 import { choosePair, createExternalGames, getExternalPolicy, nextMatchState, resultConfirmation } from './service.js';
+import { quoteClashStake } from './sol-settlement-plan.js';
 
 const A = '000000000000000000000001', B = '000000000000000000000002', C = '000000000000000000000003';
 const a = '#P0Y', b = '#Q2L', c = '#R2G';
@@ -91,6 +92,8 @@ test('public queue prefers a close match and drops all trophy restrictions after
     assert.deepEqual(choosePair([first, second], 15000, policy), [first, second]);
     assert.deepEqual(choosePair([first, second, close], 14999, policy), [first, close]);
     assert.deepEqual(choosePair([first, second, close], 15000, policy), [first, close]);
+    assert.equal(choosePair([{ ...first, stakeLamports: 1_000_000 }, second], 300_000, policy), null);
+    assert.equal(choosePair([{ ...first, stakeLamports: 1_000_000 }, { ...second, stakeLamports: 10_000_000 }], 300_000, policy), null);
     assert.equal(choosePair([first, { ...second, mode: 'classic-1v1' }], 300_000), null);
     assert.deepEqual(choosePair([{ ...first, mode: 'classic-1v1' }, { ...second, mode: 'classic-1v1' }], 300_000)
         .map(row => row._id), [A, B]);
@@ -268,6 +271,77 @@ test('public Free Demo uses public tags without tokens or permanent tag claims a
         await service.enqueue(await service.identity(C), 'free');
         assert.equal(queued.get(C).profile.tag, a);
         assert.equal(privateLink.active, true);
+    });
+});
+
+test('paid rooms require two explicit confirmed stakes and an independent admin before disbursement', async () => {
+    let now = dates.start;
+    const id = '00000000-0000-4000-8000-000000000001';
+    const quote = quoteClashStake(10_000_000, 800);
+    const match = { _id: id, entry: 'sol', state: 'ready', quote, players: [{ id: B, tag: b }, { id: C, tag: c }], joined: [B, C], ready: [], audit: [],
+        paid: { funding: {}, escrow: 'escrow', feePayer: 'fees', vault: 'vault', closed: false }, deadline: new Date(now + 600_000) };
+    const settings = { paused: false };
+    const set = (doc, path, value) => {
+        const keys = path.split('.'), field = keys.pop();
+        const container = keys.reduce((record, key) => (record[key] ??= {}), doc);
+        container[field] = value;
+    };
+    const matches = {
+        find: () => ({ sort() { return this; }, limit() { return this; }, toArray: async () => [] }),
+        aggregate: () => ({ toArray: async () => [] }),
+        findOne: async filter => filter['players.id'] && !match.players.some(p => p.id === filter['players.id']) ? null : structuredClone(match),
+        findOneAndUpdate: async (filter, update) => {
+            if (filter.entry !== 'sol' || match.paid.closed || +match.paid.nextCheck > +filter['paid.nextCheck'].$lte) return null;
+            await matches.updateOne(filter, update);
+            return structuredClone(match);
+        },
+        updateOne: async (_filter, update) => { for (const [path, value] of Object.entries(update.$set || {})) set(match, path, value); },
+        replaceOne: async (_filter, next) => Object.assign(match, next),
+    };
+    const collections = {
+        external_game_access: { findOne: async () => null }, external_game_links: { findOne: async () => null },
+        external_game_public_links: { findOne: async ({ _id }) => ({ active: true, profile: { tag: _id === B ? b : c } }) },
+        external_game_matches: matches, external_game_seats: { findOne: async () => null },
+        external_game_control: { updateOne: async () => {}, findOne: async () => settings, findOneAndUpdate: async () => settings },
+        external_game_audit: { insertOne: async () => {} },
+    };
+    const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
+    const connection = { db, readyState: 1, getClient: () => ({ withSession: fn => fn({ withTransaction: work => work() }) }) };
+    let planned = null;
+    const payments = { admissionEnabled: true, tiers: [quote], allowed: (id, tag) => [[B, b], [C, c]].some(([x, y]) => x === id && y === tag),
+        escrowAddress: 'escrow', feePayerAddress: 'fees', platformVault: 'vault',
+        prepareFunding: async (_match, playerId) => ({ state: 'pending', intent: { playerId, source: playerId }, wire: 'NEVER_EXPOSE' }),
+        reconcileFunding: async attempt => ({ state: 'confirmed', hold: { matchId: id, playerId: attempt.intent.playerId, state: 'confirmed', amountLamports: quote.stakeLamports } }),
+        disbursement: () => ({ prepare: async input => { planned = input; return { _id: id }; }, reconcile: async () => ({ status: 'settled', signature: 'fixture-signature' }) }),
+    };
+    const service = createExternalGames({ connection, User, isAdmin, env: publicEnv, payments, clock: () => now, adapter: { health: () => ({ configured: true }) } });
+    const room = `/matches/${id}`;
+    const review = `/admin/matches/${id}/settlement`;
+    await withHttp(service, async call => {
+        assert.equal((await call(B, `${room}/ready`, 'POST', { accept: true })).status, 409);
+        assert.equal((await call(A, `${room}/fund`, 'POST', { stakeLamports: quote.stakeLamports })).status, 404);
+        assert.equal((await call(B, `${room}/fund`, 'POST', { stakeLamports: 1 })).status, 409);
+        assert.equal((await call(B, `${room}/fund`, 'POST', { stakeLamports: quote.stakeLamports })).status, 200);
+        await service.tick();
+        assert.equal((await call(B, `${room}/ready`, 'POST', { accept: true })).status, 409);
+        assert.equal((await call(C, `${room}/fund`, 'POST', { stakeLamports: quote.stakeLamports })).status, 200);
+        const before = await (await call(B, `/state?room=${id}`)).text();
+        assert.ok(!before.includes('NEVER_EXPOSE'));
+        await service.tick();
+        assert.equal(match.paid.funding[B].state, 'confirmed');
+        assert.equal(match.paid.funding[C].state, 'confirmed');
+        assert.equal((await call(A, review, 'POST', { decision: 'payout', note: 'Not completed yet.' })).status, 409);
+        Object.assign(match, { state: 'completed', fingerprint: 'verified', evidence: [{ sources: 3, fingerprint: 'verified' }], result: { winnerId: B, verifiedAt: new Date(now) } });
+        match.paid.status = 'awaiting_review';
+        now += 20_001;
+        await service.tick();
+        assert.equal(planned, null);
+        assert.equal((await call(B, review, 'POST', { decision: 'payout', note: 'Attempt to self review.' })).status, 404);
+        assert.equal((await call(A, review, 'POST', { decision: 'payout', note: 'Verified both records.' })).status, 200);
+        await service.tick();
+        assert.equal(planned.result.winnerId, B);
+        assert.equal(match.result.settlement.amountLamports, 18_400_000);
+        assert.equal(match.paid.closed, true);
     });
 });
 

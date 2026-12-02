@@ -31,6 +31,13 @@ test('draws and cancellations return both stakes with no platform cut', () => {
     ]);
 });
 
+test('a definitively unfunded match returns only the stake it received', () => {
+    const refund = planClashSettlement({ ...input, state: 'unfunded_refund', holds: [holds[0]] });
+    assert.deepEqual(refund.transfers.map(({ kind, recipientId, amountLamports }) => [kind, recipientId, amountLamports]),
+        [['refund', holds[0].playerId, quote.stakeLamports]]);
+    assert.equal(planClashSettlement({ ...input, state: 'unfunded_refund', holds: [{ ...holds[0], state: 'review' }] }).status, 'hold');
+});
+
 test('never plans payments from missing/ambiguous results or incomplete custody', () => {
     for (const patch of [
         { holds: holds.slice(1) }, { holds: [holds[0], { ...holds[1], reference: holds[0].reference }] },

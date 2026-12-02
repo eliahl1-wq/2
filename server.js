@@ -1,5 +1,6 @@
 import express from 'express';
 import { createExternalGames } from './external-games/service.js';
+import { createClashPaidRuntime } from './external-games/sol-paid-runtime.js';
 import { queueAdminFood } from './admin-food-pool.js';
 import { resolveSignatureSkin, applyValidatedSlitherSkin } from './signature-skins.js';
 import { applySurvivInputPayload } from './surviv-input.js';
@@ -4026,7 +4027,13 @@ async function ensureUserDepositWallet(user) {
     return user;
 }
 
-const externalGames = createExternalGames({ connection: mongoose.connection, User, isAdmin: isAdminUserRecord });
+const clashPayments = !DEV_FREE_PLAY ? createClashPaidRuntime({ env: process.env, rpc: connection, walletFor: async id => {
+    const user = await User.findById(id).select('depositAddress depositSecret').lean();
+    if (!user?.depositAddress || !user.depositSecret) return null;
+    const signer = solanaWeb3.Keypair.fromSecretKey(decryptWalletSecret(user.depositSecret));
+    return signer.publicKey.toBase58() === user.depositAddress ? signer : null;
+} }) : null;
+const externalGames = createExternalGames({ connection: mongoose.connection, User, isAdmin: isAdminUserRecord, payments: clashPayments });
 externalGames.registerRoutes(app, { authenticateToken, rateLimit: sensitiveRateLimit });
 if (externalGames.policy.enabled) {
     let lastWorkerWarning = 0;
