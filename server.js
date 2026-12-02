@@ -287,6 +287,12 @@ let SOL_PRICE_SOURCE = 'bootstrap';
 let solPriceRefreshInFlight = null;
 const SOL_PRICE_MAX_AGE_MS = Math.max(60_000, Number(process.env.SOL_PRICE_MAX_AGE_MS || 15 * 60_000));
 const SOL_PRICE_FETCH_TIMEOUT_MS = Math.max(2_000, Number(process.env.SOL_PRICE_FETCH_TIMEOUT_MS || 8_000));
+const SOL_PRICE_SOURCES = [
+    ['CoinGecko', 'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd', data => data?.solana?.usd],
+    ['Coinbase', 'https://api.coinbase.com/v2/prices/SOL-USD/spot', data => data?.data?.amount],
+    ['Kraken', 'https://api.kraken.com/0/public/Ticker?pair=SOLUSD', data => data?.result?.SOLUSD?.c?.[0]],
+    ['Binance', 'https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT', data => data?.price],
+];
 
 if (DEV_FREE_PLAY) {
     console.warn('⚠️ DEV_FREE_PLAY is ON — join/cashout/reset use simulated money (no real Solana).');
@@ -326,7 +332,7 @@ async function fetchJsonWithTimeout(url) {
     try {
         const response = await fetch(url, { signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
+        return await response.json();
     } finally {
         clearTimeout(timeout);
     }
@@ -335,21 +341,15 @@ async function fetchJsonWithTimeout(url) {
 async function updateSolPrice() {
     if (solPriceRefreshInFlight) return solPriceRefreshInFlight;
     solPriceRefreshInFlight = (async () => {
-        try {
-            const data = await fetchJsonWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd');
-            storeSolPrice(data?.solana?.usd, 'CoinGecko');
-            return true;
-        } catch (error) {
-            console.error('[PRICE SCANNER ERROR] CoinGecko failed, trying Binance...', error.message);
+        for (const [source, url, readPrice] of SOL_PRICE_SOURCES) {
             try {
-                const data = await fetchJsonWithTimeout('https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT');
-                storeSolPrice(data?.price, 'Binance');
+                storeSolPrice(readPrice(await fetchJsonWithTimeout(url)), source);
                 return true;
-            } catch (binanceError) {
-                console.error('[PRICE SCANNER ERROR] Fallback Binance API also failed:', binanceError.message);
-                return false;
+            } catch (error) {
+                console.warn(`[PRICE SCANNER] ${source} failed: ${error.message}`);
             }
         }
+        return false;
     })().finally(() => {
         solPriceRefreshInFlight = null;
     });
@@ -368,9 +368,18 @@ async function getSettlementSolPrice() {
     }
     return SOL_PRICE_USD;
 }
-// Start scanner immediately and refresh every 5 minutes
-updateSolPrice();
-setInterval(updateSolPrice, 300000);
+function getLiveSolPrice() {
+    return isFreshPositivePrice(SOL_PRICE_USD, SOL_PRICE_UPDATED_AT, Date.now(), SOL_PRICE_MAX_AGE_MS)
+        ? SOL_PRICE_USD
+        : null;
+}
+
+async function pollSolPrice() {
+    const updated = await updateSolPrice();
+    setTimeout(pollSolPrice, updated ? 300_000 : 30_000).unref();
+}
+
+void pollSolPrice();
 
 // Kontrollera att kritiska miljövariabler finns
 if (!HOUSE_WALLET_ADDRESS || !HOUSE_WALLET_SECRET) {
@@ -4086,6 +4095,7 @@ app.get('/api/me', authenticateToken, async (req, res) => {
         userObj.balanceUsd = hasVisualOverride ? user.visualBalanceOverrideUsd : realBalanceUsd;
         userObj.balanceSol = hasVisualOverride ? userObj.balanceUsd / SOL_PRICE_USD : realBalanceSol;
         userObj.solPrice = SOL_PRICE_USD;
+        userObj.liveSolPrice = getLiveSolPrice();
         userObj.personalFreePlay = await isPersonalFreePlayUser(user);
         userObj.freePlay = DEV_FREE_PLAY || userObj.personalFreePlay;
         userObj.isAdmin = isAdminUserRecord(user);
@@ -4331,6 +4341,7 @@ app.post('/api/update-profile', sensitiveRateLimit({ limit: 20, windowMs: 60 * 6
         userObj.balanceSol = user.balance;
         userObj.balanceUsd = user.balance * SOL_PRICE_USD;
         userObj.solPrice = SOL_PRICE_USD;
+        userObj.liveSolPrice = getLiveSolPrice();
         userObj.personalFreePlay = await isPersonalFreePlayUser(user);
         userObj.freePlay = DEV_FREE_PLAY || userObj.personalFreePlay;
         Object.assign(userObj, serializeEmailVerification(user));
@@ -11529,6 +11540,7 @@ app.post('/api/login', sensitiveRateLimit({ limit: 12, windowMs: 15 * 60_000 }),
                 balanceSol: user.balance,
                 balanceUsd: user.balance * SOL_PRICE_USD,
                 solPrice: SOL_PRICE_USD,
+                liveSolPrice: getLiveSolPrice(),
                 affiliateActive: affiliateStatus.active,
                 affiliateRewardsAvailable: affiliateStatus.hasRewards,
                 ...serializeEmailVerification(user),

@@ -56,18 +56,6 @@ test('public demo is explicit, never grants admin access, and cannot enable SOL'
     assert.equal(parseBattleRule(JSON.stringify({ ...rule, type: 'ladder' })), null);
 });
 
-test('ownership verification posts over the official API and fails closed on denial', async () => {
-    const provider = createClashRoyaleAdapter({ apiKey: 'fixture', fetchImpl: async (url, init) => {
-        assert.equal(url, 'https://api.clashroyale.com/v1/players/%23P0Y/verifytoken');
-        assert.equal(init.method, 'POST');
-        const { token } = JSON.parse(init.body);
-        return token === 'allow' ? json({ status: 'ok', tag: a }) : token === 'wrong' ? json({ status: 'invalid' }) : json({}, 403);
-    } });
-    await provider.proveOwnership(a, 'allow');
-    await assert.rejects(provider.proveOwnership(a, 'wrong'), { code: 'TOKEN_REJECTED' });
-    await assert.rejects(provider.proveOwnership(a, 'denied'), { code: 'PROVIDER_VERIFY_TOKEN_ACCESS_DENIED' });
-});
-
 test('tag validation, replay identity and provider-perspective independent crown score', () => {
     assert.equal(normalizeTag(' p0y '), a);
     for (const input of ['#P0Y/battlelog', 'https://api.clashroyale.com/a', '<svg>', ['P0Y']]) assert.throws(() => normalizeTag(input));
@@ -239,20 +227,23 @@ test('admin grants and revokes access without giving the tester admin privileges
     });
 });
 
-test('ordinary accounts may access public Free Demo but cannot queue with an unverified tag', async () => {
-    const stored = { active: true, profile: { tag: c } };
+test('public Free Demo uses public tags without tokens or permanent tag claims and still rejects SOL', async () => {
+    const stored = new Map(), queued = new Map();
+    const privateLink = { active: true, profile: { tag: c } };
     const settings = { paused: false };
+    const emptyCursor = () => ({ sort() { return this; }, limit() { return this; }, toArray: async () => [] });
     const collections = {
-        external_game_links: { findOne: async () => stored, updateOne: async (_query, { $set }) => Object.assign(stored, $set) },
-        external_game_seats: { findOne: async () => null },
+        external_game_links: { findOne: async ({ _id }) => _id === A ? privateLink : null },
+        external_game_public_links: { findOne: async ({ _id }) => stored.get(_id), updateOne: async ({ _id }, { $set }) => stored.set(_id, $set) },
+        external_game_seats: { findOne: async ({ _id }) => queued.get(_id), insertOne: async row => queued.set(row._id, row), find: emptyCursor },
+        external_game_matches: { countDocuments: async () => 0, find: emptyCursor },
         external_game_control: { updateOne: async () => {}, findOneAndUpdate: async () => settings },
         external_game_access: { findOne: async ({ _id }) => _id === B ? { active: false } : null },
         external_game_audit: { insertOne: async event => assert.equal(event.token, undefined) },
     };
     const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
     const connection = { db, readyState: 1, getClient: () => ({ withSession: fn => fn({ withTransaction: work => work() }) }) };
-    const adapter = { health: () => ({ configured: true }), profile: async tag => ({ tag }),
-        proveOwnership: async (_tag, token) => { if (token !== 'allow') throw Object.assign(new Error('Rejected'), { status: 422 }); } };
+    const adapter = { health: () => ({ configured: true }), profile: async tag => ({ tag }) };
     const service = createExternalGames({ User, isAdmin, env: publicEnv, connection, adapter });
     await withHttp(service, async call => {
         assert.equal(await service.hasAccess(C, false), true);
@@ -260,16 +251,16 @@ test('ordinary accounts may access public Free Demo but cannot queue with an unv
         assert.equal((await call(null, '/profile', 'POST', { tag: c })).status, 404);
         assert.equal((await call(C, '/admin')).status, 404);
         assert.equal((await call(C, '/queue', 'POST', { entry: 'sol' })).status, 403);
-        const queued = await call(C, '/queue', 'POST', { entry: 'free' });
-        assert.equal(queued.status, 409);
-        assert.match((await queued.json()).message, /Verify ownership/);
-        assert.equal((await call(C, '/link', 'POST', { tag: c, token: 'wrong' })).status, 422);
-        assert.equal(stored.verifiedAt, undefined);
-        const linked = await call(C, '/link', 'POST', { tag: c, token: 'allow' });
-        assert.equal(linked.status, 200);
-        assert.equal((await linked.json()).token, undefined);
-        assert.ok(stored.verifiedAt instanceof Date);
-        assert.equal(stored.token, undefined);
+        assert.equal((await call(C, '/queue', 'POST', { entry: 'free' })).status, 409);
+        await service.enqueue(await service.identity(A), 'free');
+        assert.equal(queued.get(A).profile.tag, c); // reuse private link without relinking
+        assert.equal((await call(C, '/link', 'POST', { tag: c })).status, 200);
+        assert.equal((await call(C, '/unlink', 'POST', {})).status, 200);
+        assert.equal(stored.get(C).active, false);
+        assert.equal((await call(C, '/link', 'POST', { tag: a })).status, 200);
+        await service.enqueue(await service.identity(C), 'free');
+        assert.equal(queued.get(C).profile.tag, a);
+        assert.equal(privateLink.active, true);
     });
 });
 
