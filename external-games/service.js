@@ -7,6 +7,8 @@ const ROOM_SETUP_MS = 20 * MIN;
 const BATTLE_WINDOW_MS = 30 * MIN;
 const RESULT_GRACE_MS = 2 * MIN;
 const RESULT_RECHECK_MS = 15_000;
+const TROPHY_FALLBACK_MS = 15_000;
+const PREFERRED_TROPHY_GAP = 500;
 const LIVE = ['ready', 'baseline', 'armed', 'battle'];
 const TRANSITIONS = {
     ready: ['baseline', 'cancelled', 'expired'], baseline: ['armed', 'cancelled', 'expired'],
@@ -32,7 +34,7 @@ export function getExternalPolicy(env = process.env) {
     return {
         enabled: bool(env.EXTERNAL_GAMES_ENABLED) && bool(env.CLASH_ROYALE_ENABLED) && (adminOnly || publicDemo),
         publicDemo,
-        requireTrophyBand: false,
+        requireTrophyBand: publicDemo,
         realStakesRequested: bool(env.CLASH_ROYALE_REAL_STAKES_ENABLED),
         realStakes: false,
         allow: (id, admin) => admin || (publicDemo && idPattern.test(String(id))) || testers.has(String(id).toLowerCase()),
@@ -49,12 +51,18 @@ export function nextMatchState(match, state, now, reason = null) {
 }
 
 export function choosePair(seats, now, { requireTrophyBand = true } = {}) {
-    for (let i = 0; i < seats.length; i++) for (let j = i + 1; j < seats.length; j++) {
-        const a = seats[i], b = seats[j];
-        if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)) continue;
-        if (!requireTrophyBand) return [a, b];
-        const waited = Math.max(0, now - Math.min(+a.joinedAt, +b.joinedAt));
-        if (Math.abs(a.profile.trophies - b.profile.trophies) <= 500 + 250 * Math.floor(waited / 15_000)) return [a, b];
+    // Seats arrive oldest first. Give each player a short chance at a close
+    // opponent, then use their oldest eligible fallback regardless of trophies.
+    for (let i = 0; i < seats.length; i++) {
+        const a = seats[i];
+        let fallback;
+        for (let j = i + 1; j < seats.length; j++) {
+            const b = seats[j];
+            if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)) continue;
+            if (!requireTrophyBand || Math.abs(a.profile.trophies - b.profile.trophies) <= PREFERRED_TROPHY_GAP) return [a, b];
+            if (now - Math.min(+a.joinedAt, +b.joinedAt) >= TROPHY_FALLBACK_MS) fallback ??= b;
+        }
+        if (fallback) return [a, fallback];
     }
     return null;
 }

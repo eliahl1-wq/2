@@ -26,7 +26,7 @@ The old `CLASH_ROYALE_VERIFY_TOKEN_ENABLED` setting is no longer used and can be
 
 ## Persistence and operational controls
 
-Classic 1v1 and Triple Draft use separate queues and do not compare trophy counts.
+Classic 1v1 and Triple Draft use separate queues. Public matchmaking prefers opponents within 500 trophies; after the oldest player in a candidate pair has waited 15 seconds, it can pair them with any eligible opponent if no close match is available. The private preview has no trophy delay.
 
 ### Public Free Demo rollout
 
@@ -44,7 +44,11 @@ Private state updates use authenticated HTTP polling; there is no External Games
 
 The displayed balance is Arenifi's existing balance, not spendable test credits. No SOL reservation, deduction, escrow, payout or refund executes in this build. Setting `CLASH_ROYALE_REAL_STAKES_ENABLED=true` records only the requested configuration in admin status and still rejects all stakes, including requests by admins.
 
+`external-games/sol-settlement-plan.js` is an offline reference implementation. It quotes equal stakes in integer lamports and uses the existing `PLATFORM_CASHOUT_FEE_BPS` (default 800) with half-up rounding on the gross winner pot. An immutable quote must retain the fee rate from entry. With two confirmed holds for that exact match and a verified winner, it plans the winner net and platform fee; a verified draw or explicit cancellation plans full refunds. Ambiguous results, expired matches and incomplete funding are held for review. A plan is not a payment and is never published as `result.settlement.status = 'settled'`.
+
 The existing deposit wallets are the custody source of truth. `/api/me` can overwrite the cached Mongo user balance with on-chain RPC data; arena entries and withdrawals can spend from the same wallet. A Mongo-only hold would be bypassed by those paths and would not safely support a $4 payout. Implementing the requested real-balance integration requires written provider permission, applicable compliance approval, and a separately reviewed custody design with integer-lamport locks/escrow and recovery across every signer/spend path. Engineering acceptance requires demonstrating balance conservation, durable handling of partially confirmed reservations, restart reconciliation, idempotent payouts/refunds and non-overlapping spending in an isolated environment. Even with custody solved, do not settle real stakes without provider evidence sufficient to tie the battle to the intended match and rule set. No manual payout path is provided.
+
+Before wiring the live flag, use a separate funded staging custody account and no production wallet keys. Fund the two reservations through an authoritative on-chain escrow or a common spend lock used by every competing workflow. Persist the match's single immutable settlement plan before any sends; persist each signed attempt and reconcile its chain signature after restart before allowing replacement. Network fees need separate funding and are not deducted from either quoted stake. Do not start a match until both reservations are confirmed. If only one lands, reconcile that individual reservation before releasing it. Free Demo tag selection does not prove ownership; paid admission needs a separate ownership and eligibility check, and official battle evidence sufficient for stakes. Expose a confirmation to the winner's UI only once the real payout to that recipient is confirmed. Never advertise `planned` as `settled`.
 
 ## Tests and changed areas
 

@@ -83,14 +83,21 @@ test('evidence rejects historical results and detects late rematches and contrad
     assert.equal(mergeEvidence([], [[battle({ crowns: '2' })], [reverse()]], match).evidence[0].sources, 2);
 });
 
-test('skill band expands and terminal/active cancellation transitions are forbidden', () => {
+test('public queue prefers a close match and drops all trophy restrictions after 15 seconds', () => {
     const seat = (id, tag, trophies, at = 0) => ({ _id: id, profile: { tag, trophies }, joinedAt: new Date(at) });
-    const first = seat(A, a, 800), second = seat(B, b, 1800);
-    assert.equal(choosePair([first, second], 5000), null);
+    const first = seat(A, a, 800), second = seat(B, b, 13000, 14000), close = seat(C, c, 1300, 14999);
+    const policy = getExternalPolicy(publicEnv);
+    assert.equal(choosePair([first, second], 14999, policy), null);
+    assert.deepEqual(choosePair([first, second], 15000, policy), [first, second]);
+    assert.deepEqual(choosePair([first, second, close], 14999, policy), [first, close]);
+    assert.deepEqual(choosePair([first, second, close], 15000, policy), [first, close]);
     assert.equal(choosePair([first, { ...second, mode: 'classic-1v1' }], 300_000), null);
     assert.deepEqual(choosePair([{ ...first, mode: 'classic-1v1' }, { ...second, mode: 'classic-1v1' }], 300_000)
         .map(row => row._id), [A, B]);
     assert.deepEqual(choosePair([first, seat(C, a, 810), second], 30_000), [first, second]);
+});
+
+test('terminal and active battle states cannot be cancelled', () => {
     assert.throws(() => nextMatchState({ state: 'battle', audit: [] }, 'cancelled', 1));
     assert.throws(() => nextMatchState({ state: 'completed', audit: [] }, 'completed', 1));
 });
