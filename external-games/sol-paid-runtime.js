@@ -39,11 +39,23 @@ export function createClashPaidRuntime({ env, rpc, walletFor }) {
         if (escrow.publicKey.equals(feePayer.publicKey) || escrow.publicKey.equals(vault) || feePayer.publicKey.equals(vault)) return null;
     } catch { return null; }
     const escrowAddress = escrow.publicKey.toBase58();
+    async function playerWallet(id) {
+        const wallet = await walletFor(id);
+        return wallet && ![escrow.publicKey, feePayer.publicKey, vault].some(key => key.equals(wallet.publicKey)) ? wallet : null;
+    }
     return {
         admissionEnabled, tiers, escrowAddress, feePayerAddress: feePayer.publicKey.toBase58(),
+        async hasStakeBalance(playerId, stakeLamports) {
+            const wallet = await playerWallet(playerId);
+            if (!wallet) return false;
+            const [balance, reserve] = await Promise.all([
+                rpc.getBalance(wallet.publicKey, 'confirmed'), rpc.getMinimumBalanceForRentExemption(0),
+            ]);
+            return balance >= stakeLamports + reserve;
+        },
         async prepareFunding(match, playerId, now) {
-            const wallet = await walletFor(playerId);
-            if (!wallet || wallet.publicKey.equals(escrow.publicKey) || wallet.publicKey.equals(feePayer.publicKey) || wallet.publicKey.equals(vault)) return null;
+            const wallet = await playerWallet(playerId);
+            if (!wallet) return null;
             const amountLamports = match.quote.stakeLamports;
             const [balance, reserve, networkFees, latest, escrowAccount] = await Promise.all([
                 rpc.getBalance(wallet.publicKey, 'confirmed'), rpc.getMinimumBalanceForRentExemption(0),

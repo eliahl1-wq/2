@@ -40,6 +40,9 @@ test('signed stake debits only the pinned player to escrow, with separate fees a
         getLatestBlockhash: async () => ({ blockhash: owner.toBase58(), lastValidBlockHeight: 50 }) };
     const runtime = createClashPaidRuntime({ env, rpc, walletFor: async id => id === userId ? wallet : null });
     assert.ok(runtime.admissionEnabled);
+    assert.equal(await runtime.hasStakeBalance(userId, 10_000_000), true);
+    assert.equal(await runtime.hasStakeBalance(userId, 40_000_000), false, 'leaves rent reserve on entry wallet');
+    assert.equal(await runtime.hasStakeBalance('no-wallet', 10_000_000), false);
     const attempt = await runtime.prepareFunding({ _id: 'room', deadline: new Date(now + 600_000), quote: runtime.tiers[0] }, userId, now);
     const tx = Transaction.from(Buffer.from(attempt.wire, 'base64'));
     const transfer = SystemInstruction.decodeTransfer(tx.instructions[0]);

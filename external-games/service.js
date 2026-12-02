@@ -161,7 +161,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             chat: match.chat || [], abortVotes: match.abortVotes || [], canAbort: canAbortRoom(match, now),
         } : null;
         const paid = match.paid ? { stakeLamports: match.quote.stakeLamports, payoutLamports: match.quote.payoutLamports,
-            feeLamports: match.quote.feeLamports, status: match.paid.status,
+            feeLamports: match.quote.feeLamports, status: match.paid.status, autoFund: !!match.paid.autoFund,
             funding: Object.fromEntries(players.map(p => [p.id, match.paid.funding?.[p.id]?.state || 'unfunded'])) } : undefined;
         return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts,
             ...(paid && { entry: 'sol', paid }),
@@ -205,7 +205,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
         const quote = picked[0].stakeLamports ? payments?.tiers.find(t => t.stakeLamports === picked[0].stakeLamports) : null;
         if (picked[0].stakeLamports && !quote) return;
-        const paid = quote ? { status: 'funding', closed: false, funding: {}, nextCheck: date,
+        const paid = quote ? { status: 'funding', closed: false, funding: {}, nextCheck: date, autoFund: true,
             escrow: payments.escrowAddress, feePayer: payments.feePayerAddress, vault: payments.platformVault } : null;
         await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: paid ? 'sol' : 'free', state: 'ready', players, joined: [], ready: [],
             ...(paid && { paid, quote }),
@@ -268,6 +268,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     async function enqueue(actor, entry, mode = TRIPLE_DRAFT, stakeLamports) {
         if (entry !== 'free' && !(entry === 'sol' && payments?.admissionEnabled && payments.tiers.some(t => t.stakeLamports === stakeLamports))) throw externalError(403, 'SOL battles are not available.');
         const stake = entry === 'sol' ? stakeLamports : 0;
+        if (stake && !await payments.hasStakeBalance(actor.id, stake)) throw externalError(409, 'Not enough available SOL for this stake.');
         await transaction(async (db, opt, settings) => {
             if (settings.paused || !policy.rules[mode] || !provider.health().configured) throw externalError(503, 'Private matchmaking for this mode is not enabled.');
             const existing = await db.seats.findOne({ _id: actor.id }, opt);
@@ -308,14 +309,16 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         });
     }
 
-    async function joinMatch(actor, matchId) {
+    async function joinMatch(actor, matchId, agreedLamports) {
         if (!roomPattern.test(matchId)) throw blocked();
         return transaction(async (db, opt, settings) => {
             const match = await db.matches.findOne({ _id: matchId, 'players.id': actor.id }, opt);
             if (!match || !await hasAccess(actor.id, actor.admin, opt)) throw blocked();
             if (settings.paused || match.state !== 'ready' || +match.deadline <= clock()) throw conflict('This match can no longer be accepted.');
+            if (match.paid?.autoFund && (!sameCustody(match) || agreedLamports !== match.quote.stakeLamports)) throw conflict('Confirm the displayed SOL stake to accept this match.');
             if (match.joined && !match.joined.includes(actor.id)) {
-                await db.matches.updateOne({ _id: matchId }, { $addToSet: { joined: actor.id } }, opt);
+                await db.matches.updateOne({ _id: matchId }, { $addToSet: { joined: actor.id },
+                    ...(match.paid?.autoFund && match.joined.length === 1 && { $set: { 'paid.nextCheck': new Date(clock()) } }) }, opt);
             }
             return { ok: true };
         });
@@ -460,7 +463,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const participant = { _id: matchId, entry: 'sol', 'players.id': actor.id };
         function validate(match, settings) {
             if (!match) throw blocked();
-            if (!sameCustody(match) || settings?.paused || match.joined?.length !== 2
+            if (match.paid.autoFund || !sameCustody(match) || settings?.paused || match.joined?.length !== 2
                 || match.state !== 'ready' || +match.deadline - clock() < MIN || match.abortVotes?.length
                 || agreedLamports !== match.quote.stakeLamports) throw conflict('This SOL stake can no longer be confirmed.');
         }
@@ -508,6 +511,22 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             { returnDocument: 'after', sort: { 'paid.nextCheck': 1 }, writeConcern: { w: 'majority' } });
         if (!match || !sameCustody(match)) return;
         const filter = { _id: match._id, 'paid.closed': false };
+        const canPrepare = row => row?.paid?.autoFund && row.state === 'ready' && row.joined?.length === 2
+            && +row.deadline > clock() && !row.abortVotes?.length && !Object.keys(row.paid.funding).length;
+        if (canPrepare(match)) {
+            // Prepare both offline, then pin both in one transaction. If a stake
+            // is unaffordable, no signed transaction is made available to send.
+            const attempts = await Promise.all(match.players.map(player => payments.prepareFunding(match, player.id, clock())));
+            await transaction(async (db, opt, settings) => {
+                const current = await db.matches.findOne(filter, opt);
+                if (!canPrepare(current) || !sameCustody(current)) return;
+                if (settings.paused || !await eligiblePlayers(current.players, db, opt)) return finish(db, opt, current, 'cancelled', 'match_unavailable');
+                if (attempts.some(attempt => !attempt)) return finish(db, opt, current, 'cancelled', 'stake_unavailable');
+                await db.matches.updateOne(filter, { $set: { 'paid.funding': Object.fromEntries(current.players.map((player, index) => [player.id, attempts[index]])),
+                    'paid.nextCheck': new Date(clock()) } }, opt);
+            });
+            return;
+        }
         for (const [id, attempt] of Object.entries(match.paid.funding)) {
             if (!['pending', 'review'].includes(attempt.state)) continue;
             const next = await payments.reconcileFunding(attempt, match.state === 'ready' && now < +match.deadline && !match.abortVotes?.length);
@@ -612,7 +631,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             });
             return snapshot(actor);
         }, { limit: 12 });
-        route('post', '/matches/:matchId/join', (req, actor) => joinMatch(actor, req.params.matchId), { limit: 12 });
+        route('post', '/matches/:matchId/join', (req, actor) => joinMatch(actor, req.params.matchId, req.body?.stakeLamports), { limit: 12 });
         route('post', '/matches/:matchId/fund', (req, actor) => fundMatch(actor, req.params.matchId, req.body?.stakeLamports), { limit: 6 });
         route('post', '/matches/:matchId/start', (req, actor) => startMatch(actor, req.params.matchId), { limit: 12 });
         route('post', '/matches/:matchId/ready', async (req, actor) => {

@@ -273,8 +273,12 @@ test('public Free Demo uses public tags without tokens or permanent tag claims a
         assert.equal(privateLink.active, true);
     });
     queued.delete(C);
+    let enoughSol = false;
     const paidService = createExternalGames({ User, isAdmin, env: publicEnv, connection, adapter,
-        payments: { admissionEnabled: true, tiers: [quoteClashStake(20_000_000)] } });
+        payments: { admissionEnabled: true, tiers: [quoteClashStake(20_000_000)], hasStakeBalance: async () => enoughSol } });
+    await assert.rejects(paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 20_000_000), { status: 409 });
+    assert.equal(queued.has(C), false);
+    enoughSol = true;
     await paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 20_000_000);
     assert.equal(queued.get(C).stakeLamports, 20_000_000, 'ordinary public account can queue without a second approval or token');
 });
@@ -283,8 +287,8 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
     let now = dates.start;
     const id = '00000000-0000-4000-8000-000000000001';
     const quote = quoteClashStake(10_000_000, 800);
-    const match = { _id: id, entry: 'sol', state: 'ready', quote, players: [{ id: B, tag: b }, { id: C, tag: c }], joined: [B, C], ready: [], audit: [],
-        paid: { funding: {}, escrow: 'escrow', feePayer: 'fees', vault: 'vault', closed: false }, deadline: new Date(now + 600_000) };
+    const match = { _id: id, entry: 'sol', state: 'ready', quote, players: [{ id: B, tag: b }, { id: C, tag: c }], joined: [], ready: [], audit: [],
+        paid: { autoFund: true, funding: {}, escrow: 'escrow', feePayer: 'fees', vault: 'vault', closed: false, nextCheck: new Date(now) }, deadline: new Date(now + 600_000) };
     const settings = { paused: false };
     const set = (doc, path, value) => {
         const keys = path.split('.'), field = keys.pop();
@@ -300,7 +304,10 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
             await matches.updateOne(filter, update);
             return structuredClone(match);
         },
-        updateOne: async (_filter, update) => { for (const [path, value] of Object.entries(update.$set || {})) set(match, path, value); },
+        updateOne: async (_filter, update) => {
+            for (const [path, value] of Object.entries(update.$set || {})) set(match, path, value);
+            if (update.$addToSet?.joined && !match.joined.includes(update.$addToSet.joined)) match.joined.push(update.$addToSet.joined);
+        },
         replaceOne: async (_filter, next) => Object.assign(match, next),
     };
     const collections = {
@@ -325,11 +332,15 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
     await withHttp(service, async call => {
         assert.equal((await call(B, `${room}/ready`, 'POST', { accept: true })).status, 409);
         assert.equal((await call(A, `${room}/fund`, 'POST', { stakeLamports: quote.stakeLamports })).status, 404);
-        assert.equal((await call(B, `${room}/fund`, 'POST', { stakeLamports: 1 })).status, 409);
-        assert.equal((await call(B, `${room}/fund`, 'POST', { stakeLamports: quote.stakeLamports })).status, 200);
+        assert.equal((await call(B, `${room}/join`, 'POST', { stakeLamports: 1 })).status, 409);
+        assert.equal((await call(B, `${room}/join`, 'POST', { stakeLamports: quote.stakeLamports })).status, 200);
         await service.tick();
+        assert.deepEqual(match.paid.funding, {}, 'only one acceptance does not start funding');
         assert.equal((await call(B, `${room}/ready`, 'POST', { accept: true })).status, 409);
-        assert.equal((await call(C, `${room}/fund`, 'POST', { stakeLamports: quote.stakeLamports })).status, 200);
+        assert.equal((await call(C, `${room}/join`, 'POST', { stakeLamports: quote.stakeLamports })).status, 200);
+        await service.tick();
+        assert.equal(match.paid.funding[B].state, 'pending');
+        assert.equal(match.paid.funding[C].state, 'pending');
         const before = await (await call(B, `/state?room=${id}`)).text();
         assert.ok(!before.includes('NEVER_EXPOSE'));
         await service.tick();
