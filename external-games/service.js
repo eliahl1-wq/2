@@ -21,10 +21,11 @@ function clashMode(value = TRIPLE_DRAFT) {
 
 export function getExternalPolicy(env = process.env) {
     const testers = new Set(String(env.EXTERNAL_GAMES_TESTER_IDS || '').split(',').map(x => x.trim().toLowerCase()).filter(x => idPattern.test(x)));
+    const adminOnly = env.EXTERNAL_GAMES_ADMIN_ONLY == null || bool(env.EXTERNAL_GAMES_ADMIN_ONLY);
     return {
         // An explicit attempt to make this public disables access rather than granting it.
-        enabled: bool(env.EXTERNAL_GAMES_ENABLED) && bool(env.CLASH_ROYALE_ENABLED)
-            && (env.EXTERNAL_GAMES_ADMIN_ONLY == null || bool(env.EXTERNAL_GAMES_ADMIN_ONLY)),
+        enabled: bool(env.EXTERNAL_GAMES_ENABLED) && bool(env.CLASH_ROYALE_ENABLED) && adminOnly,
+        requireTrophyBand: !adminOnly,
         realStakesRequested: bool(env.CLASH_ROYALE_REAL_STAKES_ENABLED),
         realStakes: false,
         allow: (id, admin) => admin || testers.has(String(id).toLowerCase()),
@@ -40,10 +41,11 @@ export function nextMatchState(match, state, now, reason = null) {
     return { ...match, state, reason, updatedAt: new Date(now), audit: [...match.audit, { state, at: new Date(now), reason }] };
 }
 
-export function choosePair(seats, now) {
+export function choosePair(seats, now, { requireTrophyBand = true } = {}) {
     for (let i = 0; i < seats.length; i++) for (let j = i + 1; j < seats.length; j++) {
         const a = seats[i], b = seats[j];
         if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)) continue;
+        if (!requireTrophyBand) return [a, b];
         const waited = Math.max(0, now - Math.min(+a.joinedAt, +b.joinedAt));
         if (Math.abs(a.profile.trophies - b.profile.trophies) <= 500 + 250 * Math.floor(waited / 15_000)) return [a, b];
     }
@@ -136,7 +138,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         if (await db.matches.countDocuments({ state: { $in: LIVE } }, { ...opt, limit: 6 }) >= 6) return;
         const modeFilter = mode === TRIPLE_DRAFT ? { $in: [TRIPLE_DRAFT, null] } : mode;
         const queued = await db.seats.find({ mode: modeFilter, state: 'queued', 'profile.playerId': { $type: 'string' }, expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
-        const picked = choosePair(queued, now);
+        const picked = choosePair(queued, now, policy);
         if (!picked) return;
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
         if (await db.matches.findOne({ state: { $in: LIVE }, 'players.tag': { $in: players.map(p => p.tag) } }, opt)) return;

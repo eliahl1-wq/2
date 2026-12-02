@@ -27,6 +27,7 @@ test('policy denies by default and public flag cannot override private access', 
     assert.equal(getExternalPolicy({ ...env, EXTERNAL_GAMES_ADMIN_ONLY: 'false' }).enabled, false);
     const policy = getExternalPolicy(env);
     assert.ok(policy.enabled && policy.allow(A, true) && policy.allow(B, false));
+    assert.equal(policy.requireTrophyBand, false);
     assert.equal(policy.allow(C, false), false);
     assert.equal(policy.realStakesRequested, true);
     assert.equal(policy.realStakes, false);
@@ -73,6 +74,18 @@ test('skill band expands and terminal/active cancellation transitions are forbid
     assert.deepEqual(choosePair([first, seat(C, a, 810), second], 30_000), [first, second]);
     assert.throws(() => nextMatchState({ state: 'battle', audit: [] }, 'cancelled', 1));
     assert.throws(() => nextMatchState({ state: 'completed', audit: [] }, 'completed', 1));
+});
+
+test('private Clash preview ignores trophy gaps but not mode or identity', () => {
+    const policy = getExternalPolicy(env);
+    for (const mode of ['classic-1v1', 'triple-draft']) {
+        const first = { _id: A, mode, profile: { tag: a, trophies: 13000 }, joinedAt: new Date(0) };
+        const second = { _id: B, mode, profile: { tag: b, trophies: 100 }, joinedAt: new Date(0) };
+        assert.deepEqual(choosePair([first, second], 0, policy), [first, second]);
+        assert.equal(choosePair([first, second], 0), null);
+        assert.equal(choosePair([first, { ...second, mode: mode === 'classic-1v1' ? 'triple-draft' : 'classic-1v1' }], 0, policy), null);
+        assert.equal(choosePair([first, { ...second, profile: first.profile }], 0, policy), null);
+    }
 });
 
 test('provider client only reads from the fixed official origin and supports fresh profile reads', async () => {
@@ -186,7 +199,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
         assert.equal(init.method, 'GET');
         const tag = decodeURIComponent(url.match(/players\/([^/]+)/)[1]);
         if (url.endsWith('battlelog')) return json(logs[tag] || []);
-        return json({ tag, name: tag, trophies: 1000 });
+        return json({ tag, name: tag, trophies: tag === a ? 13000 : 100 });
     } });
     const build = (settings = env) => createExternalGames({ connection, User, isAdmin, env: settings, clock: () => now, adapter: provider });
     const state = async (call, id) => (await call(id, '/state')).json();
