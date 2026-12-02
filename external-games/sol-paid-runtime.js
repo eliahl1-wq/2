@@ -6,7 +6,7 @@ import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
 import { quoteClashStake } from './sol-settlement-plan.js';
 
 const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
-const DEFAULT_TIERS_LAMPORTS = [20_000_000, 50_000_000, 100_000_000];
+const DEFAULT_TIERS_USD = [2, 5, 10];
 const decodeKeypair = secret => Keypair.fromSecretKey(bs58.decode(secret || ''));
 
 export async function readClashWalletBalances({ env, rpc, solPrice }) {
@@ -24,12 +24,11 @@ export async function readClashWalletBalances({ env, rpc, solPrice }) {
     return { escrow, feePayer };
 }
 
-export function createClashPaidRuntime({ env, rpc, walletFor }) {
+export function createClashPaidRuntime({ env, rpc, walletFor, getSolPrice = () => null }) {
     if (env.DEV_FREE_PLAY === 'true') return null;
-    const rawTiers = env.CLASH_ROYALE_PAID_STAKES_LAMPORTS?.trim();
-    const tiers = [...new Set(rawTiers ? rawTiers.split(',').map(Number) : DEFAULT_TIERS_LAMPORTS)].filter(value =>
-        Number.isSafeInteger(value) && value >= 1_000_000 && value <= 1_000_000_000).sort((a, b) => a - b).slice(0, 4)
-        .map(stake => quoteClashStake(stake)).filter(quote => quote.payoutLamports > quote.stakeLamports);
+    const rawTiers = env.CLASH_ROYALE_PAID_STAKES_USD?.trim();
+    const tiers = [...new Set(rawTiers ? rawTiers.split(',').map(Number) : DEFAULT_TIERS_USD)].filter(value =>
+        Number.isSafeInteger(value) && value >= 1 && value <= 100).sort((a, b) => a - b).slice(0, 4);
     const admissionEnabled = env.CLASH_ROYALE_REAL_STAKES_ENABLED === 'true' && tiers.length > 0;
     let escrow, feePayer, vault;
     try {
@@ -45,6 +44,15 @@ export function createClashPaidRuntime({ env, rpc, walletFor }) {
     }
     return {
         admissionEnabled, tiers, escrowAddress, feePayerAddress: feePayer.publicKey.toBase58(),
+        quoteTiers() {
+            const solPriceUsd = getSolPrice();
+            return tiers.map(stakeUsd => {
+                const lamports = Math.round(stakeUsd / solPriceUsd * LAMPORTS_PER_SOL);
+                if (!Number.isFinite(solPriceUsd) || solPriceUsd <= 0 || !Number.isSafeInteger(lamports) || lamports < 1_000_000 || lamports > 1_000_000_000) return { stakeUsd };
+                const quote = quoteClashStake(lamports);
+                return quote.payoutLamports > quote.stakeLamports ? { stakeUsd, solPriceUsd, ...quote } : { stakeUsd };
+            });
+        },
         async hasStakeBalance(playerId, stakeLamports) {
             const wallet = await playerWallet(playerId);
             if (!wallet) return false;

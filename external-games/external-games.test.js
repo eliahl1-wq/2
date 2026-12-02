@@ -94,6 +94,10 @@ test('public queue prefers a close match and drops all trophy restrictions after
     assert.deepEqual(choosePair([first, second, close], 15000, policy), [first, close]);
     assert.equal(choosePair([{ ...first, stakeLamports: 1_000_000 }, second], 300_000, policy), null);
     assert.equal(choosePair([{ ...first, stakeLamports: 1_000_000 }, { ...second, stakeLamports: 10_000_000 }], 300_000, policy), null);
+    const usdFirst = { ...first, stakeUsd: 2, stakeLamports: 10_000_000 };
+    const usdSecond = { ...second, stakeUsd: 2, stakeLamports: 20_000_000 };
+    assert.deepEqual(choosePair([usdFirst, usdSecond], 300_000, policy), [usdFirst, usdSecond]);
+    assert.equal(choosePair([usdFirst, { ...usdSecond, stakeUsd: 5 }], 300_000, policy), null);
     assert.equal(choosePair([first, { ...second, mode: 'classic-1v1' }], 300_000), null);
     assert.deepEqual(choosePair([{ ...first, mode: 'classic-1v1' }, { ...second, mode: 'classic-1v1' }], 300_000)
         .map(row => row._id), [A, B]);
@@ -275,11 +279,13 @@ test('public Free Demo uses public tags without tokens or permanent tag claims a
     queued.delete(C);
     let enoughSol = false;
     const paidService = createExternalGames({ User, isAdmin, env: publicEnv, connection, adapter,
-        payments: { admissionEnabled: true, tiers: [quoteClashStake(20_000_000)], hasStakeBalance: async () => enoughSol } });
-    await assert.rejects(paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 20_000_000), { status: 409 });
+        payments: { admissionEnabled: true, tiers: [2], quoteTiers: () => [{ stakeUsd: 2, ...quoteClashStake(20_000_000) }],
+            hasStakeBalance: async (_id, lamports) => lamports === 20_000_000 && enoughSol } });
+    await assert.rejects(paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 2), { status: 409 });
     assert.equal(queued.has(C), false);
     enoughSol = true;
-    await paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 20_000_000);
+    await paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 2);
+    assert.equal(queued.get(C).stakeUsd, 2);
     assert.equal(queued.get(C).stakeLamports, 20_000_000, 'ordinary public account can queue without a second approval or token');
 });
 
@@ -320,7 +326,7 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
     const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
     const connection = { db, readyState: 1, getClient: () => ({ withSession: fn => fn({ withTransaction: work => work() }) }) };
     let planned = null;
-    const payments = { admissionEnabled: true, tiers: [quote],
+    const payments = { admissionEnabled: true, tiers: [2], quoteTiers: () => [{ stakeUsd: 2, ...quote }],
         escrowAddress: 'escrow', feePayerAddress: 'fees', platformVault: 'vault',
         prepareFunding: async (_match, playerId) => ({ state: 'pending', intent: { playerId, source: playerId }, wire: 'NEVER_EXPOSE' }),
         reconcileFunding: async attempt => ({ state: 'confirmed', hold: { matchId: id, playerId: attempt.intent.playerId, state: 'confirmed', amountLamports: quote.stakeLamports } }),

@@ -4027,7 +4027,7 @@ async function ensureUserDepositWallet(user) {
     return user;
 }
 
-const clashPayments = !DEV_FREE_PLAY ? createClashPaidRuntime({ env: process.env, rpc: connection, walletFor: async id => {
+const clashPayments = !DEV_FREE_PLAY ? createClashPaidRuntime({ env: process.env, rpc: connection, getSolPrice: getLiveSolPrice, walletFor: async id => {
     const user = await User.findById(id).select('depositAddress depositSecret').lean();
     if (!user?.depositAddress || !user.depositSecret) return null;
     const signer = solanaWeb3.Keypair.fromSecretKey(decryptWalletSecret(user.depositSecret));

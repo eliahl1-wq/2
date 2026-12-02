@@ -59,7 +59,8 @@ export function choosePair(seats, now, { requireTrophyBand = true } = {}) {
         for (let j = i + 1; j < seats.length; j++) {
             const b = seats[j];
             if (a._id === b._id || a.profile.tag === b.profile.tag || (a.mode || TRIPLE_DRAFT) !== (b.mode || TRIPLE_DRAFT)
-                || (a.stakeLamports || 0) !== (b.stakeLamports || 0)) continue;
+                || (a.stakeUsd || 0) !== (b.stakeUsd || 0)
+                || (!a.stakeUsd && (a.stakeLamports || 0) !== (b.stakeLamports || 0))) continue;
             if (!requireTrophyBand || Math.abs(a.profile.trophies - b.profile.trophies) <= PREFERRED_TROPHY_GAP) return [a, b];
             if (now - Math.min(+a.joinedAt, +b.joinedAt) >= TROPHY_FALLBACK_MS) fallback ??= b;
         }
@@ -161,6 +162,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             chat: match.chat || [], abortVotes: match.abortVotes || [], canAbort: canAbortRoom(match, now),
         } : null;
         const paid = match.paid ? { stakeLamports: match.quote.stakeLamports, payoutLamports: match.quote.payoutLamports,
+            stakeUsd: match.quote.stakeUsd,
             feeLamports: match.quote.feeLamports, status: match.paid.status, autoFund: !!match.paid.autoFund,
             funding: Object.fromEntries(players.map(p => [p.id, match.paid.funding?.[p.id]?.state || 'unfunded'])) } : undefined;
         return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts,
@@ -189,8 +191,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const queued = await db.seats.find({ mode: modeFilter, state: 'queued', expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
         const busyTags = policy.publicDemo ? new Set((await db.matches.find({ state: { $in: LIVE } }, { ...opt, projection: { 'players.tag': 1 } }).limit(6).toArray())
             .flatMap(match => match.players.map(player => player.tag))) : null;
-        const available = queued.filter(row => (!busyTags || !busyTags.has(row.profile.tag)) && (!row.stakeLamports
-            || (payments?.admissionEnabled && payments.tiers.some(t => t.stakeLamports === row.stakeLamports))));
+        const quotes = new Map((payments?.admissionEnabled ? payments.quoteTiers() : []).filter(quote => quote.stakeLamports).map(quote => [quote.stakeUsd, quote]));
+        const available = queued.filter(row => (!busyTags || !busyTags.has(row.profile.tag))
+            && (row.stakeUsd ? quotes.has(row.stakeUsd) : !row.stakeLamports));
         const picked = choosePair(available, now, policy);
         if (!picked) return;
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
@@ -203,8 +206,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const date = new Date(now), deadline = new Date(now + ROOM_SETUP_MS), matchId = randomUUID();
         const recentPairCount = await db.matches.countDocuments({ 'players.id': { $all: players.map(p => p.id) },
             state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
-        const quote = picked[0].stakeLamports ? payments?.tiers.find(t => t.stakeLamports === picked[0].stakeLamports) : null;
-        if (picked[0].stakeLamports && !quote) return;
+        const quote = quotes.get(picked[0].stakeUsd);
         const paid = quote ? { status: 'funding', closed: false, funding: {}, nextCheck: date, autoFund: true,
             escrow: payments.escrowAddress, feePayer: payments.feePayerAddress, vault: payments.platformVault } : null;
         await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: paid ? 'sol' : 'free', state: 'ready', players, joined: [], ready: [],
@@ -237,8 +239,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         return { self: actor.id, admin: actor.admin, publicDemo: policy.publicDemo, profile: link?.active ? { ...linkedProfile, linkedAt: link.linkedAt || link.createdAt } : null,
             canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
             paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
-            realStakes, ...(realStakes && { paidTiers: payments.tiers }),
-            queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt, stakeLamports: seat.stakeLamports } : null,
+            realStakes, ...(realStakes && { paidTiers: payments.quoteTiers() }),
+            queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt, stakeUsd: seat.stakeUsd } : null,
             match: publicMatch(requestedRoom || match, actor.id, !!requestedRoom), serverNow: new Date(clock()), history: history.map(row => publicMatch(row)), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
@@ -265,23 +267,28 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
     }
 
-    async function enqueue(actor, entry, mode = TRIPLE_DRAFT, stakeLamports) {
-        if (entry !== 'free' && !(entry === 'sol' && payments?.admissionEnabled && payments.tiers.some(t => t.stakeLamports === stakeLamports))) throw externalError(403, 'SOL battles are not available.');
-        const stake = entry === 'sol' ? stakeLamports : 0;
-        if (stake && !await payments.hasStakeBalance(actor.id, stake)) throw externalError(409, 'Not enough available SOL for this stake.');
+    async function enqueue(actor, entry, mode = TRIPLE_DRAFT, stakeUsd) {
+        if (entry !== 'free' && !(entry === 'sol' && payments?.admissionEnabled && payments.tiers.includes(stakeUsd))) throw externalError(403, 'SOL battles are not available. Refresh to see the current stake options.');
+        const stake = entry === 'sol' ? stakeUsd : 0;
+        const quote = stake ? payments.quoteTiers().find(tier => tier.stakeUsd === stake) : null;
+        if (stake && !quote?.stakeLamports) throw externalError(503, 'Live SOL price is temporarily unavailable.');
+        if (stake && !await payments.hasStakeBalance(actor.id, quote.stakeLamports)) throw externalError(409, 'Not enough available SOL for this stake.');
         await transaction(async (db, opt, settings) => {
             if (settings.paused || !policy.rules[mode] || !provider.health().configured) throw externalError(503, 'Private matchmaking for this mode is not enabled.');
             const existing = await db.seats.findOne({ _id: actor.id }, opt);
-            if (existing) {
+            if (existing?.state === 'queued' && existing.stakeLamports && !existing.stakeUsd) {
+                await db.seats.deleteOne({ _id: actor.id, state: 'queued' }, opt);
+            } else if (existing) {
                 if ((existing.mode || TRIPLE_DRAFT) !== mode) throw conflict('Leave the other Clash Royale queue first.');
-                if ((existing.stakeLamports || 0) !== stake) throw conflict('Leave your current queue before changing the stake.');
+                if ((existing.stakeUsd || 0) !== stake) throw conflict('Leave your current queue before changing the stake.');
                 return;
             }
             const link = await readLink(db, actor.id, opt);
             if (!link?.active || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
             if (stake && await db.matches.findOne({ entry: 'sol', 'players.id': actor.id, 'paid.closed': false }, opt)) throw conflict('Your previous SOL match is still being reconciled.');
             const now = clock();
-            await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile, ...(stake && { stakeLamports: stake }), joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
+            await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile,
+                ...(stake && { stakeUsd: stake, stakeLamports: quote.stakeLamports }), joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
             await pair(db, opt, settings, now, mode);
         });
     }
@@ -621,7 +628,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }), { limit: 6 });
         route('post', '/queue', async (req, actor) => {
             const mode = clashMode(req.body?.mode);
-            await enqueue(actor, req.body?.entry, mode, req.body?.stakeLamports);
+            await enqueue(actor, req.body?.entry, mode, req.body?.stakeUsd);
             return snapshot(actor, undefined, mode);
         }, { limit: 12 });
         route('delete', '/queue', async (_req, actor) => {
