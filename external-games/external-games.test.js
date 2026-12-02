@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import { MongoClient } from 'mongodb';
 import { randomUUID } from 'node:crypto';
-import { createClashRoyaleAdapter, mergeEvidence, normalizeBattle, normalizePlayerId, normalizeTag, parseBattleRule } from './clash-royale.js';
+import { createClashRoyaleAdapter, mergeEvidence, normalizeBattle, normalizeTag, parseBattleRule } from './clash-royale.js';
+import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
 import { choosePair, createExternalGames, getExternalPolicy, nextMatchState } from './service.js';
 
 const A = '000000000000000000000001', B = '000000000000000000000002', C = '000000000000000000000003';
@@ -121,11 +122,33 @@ test('provider rejects denied reads and schema errors and backs off on rate limi
 });
 
 
-test('Supercell Player ID is distinct from a tag and only accepts bounded plain text', () => {
-    assert.equal(normalizePlayerId('  Räven02  '), 'Räven02');
-    for (const invalid of [undefined, '', '#P0Y', '<b>test</b>', 'one\ntwo', 'https://example.test', 'a'.repeat(65)]) {
-        assert.throws(() => normalizePlayerId(invalid), { code: 'INVALID_PLAYER_ID' });
+test('only official friend links for the linked tag can be shared; reposting does not renew expiry', () => {
+    const url = 'https://link.clashroyale.com/invite/friend/en?tag=P0Y&token=testonly&platform=iOS&m=0';
+    const invite = friendInvite(url, a, 0);
+    assert.equal(invite.url, url);
+    assert.equal(+invite.expiresAt, 12 * 60 * 60_000);
+    assert.deepEqual(friendInvite(url, a, 9_000, invite), invite);
+    assert.throws(() => friendInvite(url, b, 0), { code: 'FRIEND_LINK_TAG_MISMATCH' });
+    for (const invalid of [url.replace('https:', 'http:'), url.replace('/friend/', '/clan/'), url.replace('.com/', '.com.example/'),
+        url.replace('https://', 'https://user@'), url + '&tag=P0Y', url + '&next=https://example.com', url + '#redirect']) {
+        assert.throws(() => friendInvite(invalid, a, 0), { code: 'INVALID_FRIEND_LINK' });
     }
+});
+
+test('mutual abort is available before battle, requires distinct participants, and supports withdrawal', () => {
+    const room = { state: 'ready', deadline: new Date(5000), players: [{ id: A }, { id: B }] };
+    assert.equal(canAbortRoom(room, 4999), true);
+    assert.equal(canAbortRoom(room, 5000), false);
+    assert.equal(canAbortRoom({ ...room, state: 'baseline' }, 4999), true);
+    assert.equal(canAbortRoom({ ...room, state: 'battle' }, 4999), false);
+    assert.deepEqual(roomAbortVote(room, A, true), { votes: [A], unanimous: false });
+    const requested = { ...room, abortVotes: [A] };
+    assert.deepEqual(roomAbortVote(requested, A, true), { votes: [A], unanimous: false });
+    assert.deepEqual(roomAbortVote(requested, A, false), { votes: [], unanimous: false });
+    assert.deepEqual(roomAbortVote(requested, B, true), { votes: [A, B], unanimous: true });
+    assert.throws(() => roomAbortVote(requested, C, true), { status: 404 });
+    assert.equal(roomChatText('  Hey! 😀  '), 'Hey! 😀');
+    for (const invalid of ['', 'a'.repeat(301), 'line\nbreak']) assert.throws(() => roomChatText(invalid), { code: 'INVALID_ROOM_MESSAGE' });
 });
 
 const users = { [A]: 'admin', [B]: 'tester', [C]: 'ordinary' };
@@ -206,7 +229,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
     try {
         const service = build({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
         await withHttp(service, async call => {
-            const link = (id, tag) => call(id, '/link', 'POST', { tag, playerId: id === A ? 'FixtureAdmin' : 'FixtureTester' });
+            const link = (id, tag) => call(id, '/link', 'POST', { tag });
             assert.equal((await link(B, b)).status, 404);
             assert.equal((await call(A, '/admin/access', 'POST', { username: 'tester', active: true })).status, 200);
             assert.equal((await link(A, '#INVALID')).status, 400);
@@ -217,7 +240,6 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             for (const response of await Promise.all([queue(A), queue(A), queue(B), queue(B)])) assert.equal(response.status, 200);
             const [left, right] = await Promise.all([state(call, A), state(call, B)]);
             assert.equal(left.match.id, right.match.id);
-            assert.equal(left.match.players.find(player => player.id === B).playerId, 'FixtureTester');
             const room = `/state?room=${left.match.id}`;
             assert.equal((await (await call(B, room)).json()).match.id, left.match.id);
             assert.equal((await call(C, room)).status, 404);
@@ -228,6 +250,14 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             assert.equal(await db.collection('external_game_matches').countDocuments(), 1);
             assert.equal((await link(A, a)).status, 409);
             const ready = `/matches/${left.match.id}/ready`;
+            const invite = `/matches/${left.match.id}/friend-invite`;
+            const url = 'https://link.clashroyale.com/invite/friend/en?tag=P0Y&token=testonly&platform=iOS';
+            assert.equal((await call(A, invite, 'POST', { url })).status, 200);
+            assert.equal((await state(call, B)).match.room.friendInvites[0].url, url);
+            assert.equal((await call(C, invite, 'POST', { url })).status, 404);
+            const chat = `/matches/${left.match.id}/chat`;
+            assert.equal((await call(A, chat, 'POST', { text: 'Ready when you are' })).status, 200);
+            assert.equal((await state(call, B)).match.room.chat[0].text, 'Ready when you are');
             for (const response of await Promise.all([A, B].map(id => call(id, ready, 'POST', { accept: true })))) assert.equal(response.status, 200);
             assert.equal((await state(call, A)).match.state, 'baseline');
             const restarted = build();
@@ -243,6 +273,8 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             const after = await state(call, A);
             assert.equal(after.stats.wins, 1);
             assert.ok(after.history[0].players.every(player => !('playerId' in player)));
+            assert.equal(after.history[0].room, undefined);
+            assert.equal((await db.collection('external_game_matches').findOne({ _id: left.match.id })).friendInvites, undefined);
             assert.equal(after.match, null);
             assert.equal((await (await call(B, room)).json()).match.state, 'completed');
             assert.equal((await state(call, B)).stats.losses, 1);
@@ -254,7 +286,10 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             assert.equal((await call(A, '/admin/pause', 'POST', { paused: false })).status, 200);
             await queue(A); await queue(B);
             const declined = (await state(call, A)).match;
-            assert.equal((await call(B, `/matches/${declined.id}/ready`, 'POST', { accept: false })).status, 200);
+            const abort = `/matches/${declined.id}/abort`;
+            assert.equal((await call(B, abort, 'POST', { requested: true })).status, 200);
+            assert.equal((await state(call, A)).match.state, 'ready');
+            assert.equal((await call(A, abort, 'POST', { requested: true })).status, 200);
             assert.equal((await state(call, A)).history[0].state, 'cancelled');
             await queue(A); await queue(B);
             const expires = (await state(call, A)).match;
