@@ -1,12 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import bs58 from 'bs58';
-import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { clashFundingMemo, inspectClashEscrowFunding } from './sol-escrow-funding.js';
 import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
 import { quoteClashStake } from './sol-settlement-plan.js';
 
 const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 const DEFAULT_TIERS_LAMPORTS = [20_000_000, 50_000_000, 100_000_000];
+const decodeKeypair = secret => Keypair.fromSecretKey(bs58.decode(secret || ''));
+
+export async function readClashWalletBalances({ env, rpc, solPrice }) {
+    // Display each configured wallet independently of whether matches are open.
+    const read = async secret => {
+        let publicKey;
+        try { publicKey = decodeKeypair(secret).publicKey; } catch { return null; }
+        const address = publicKey.toBase58();
+        try {
+            const balanceSol = await rpc.getBalance(publicKey, 'confirmed') / LAMPORTS_PER_SOL;
+            return { address, balanceSol, balanceUsd: Number.isFinite(solPrice) && solPrice > 0 ? balanceSol * solPrice : null };
+        } catch { return { address, balanceSol: null, balanceUsd: null }; }
+    };
+    const [escrow, feePayer] = await Promise.all([read(env.CLASH_ROYALE_ESCROW_SECRET), read(env.CLASH_ROYALE_FEE_PAYER_SECRET)]);
+    return { escrow, feePayer };
+}
 
 export function createClashPaidRuntime({ env, rpc, walletFor }) {
     if (env.DEV_FREE_PLAY === 'true') return null;
@@ -17,8 +33,8 @@ export function createClashPaidRuntime({ env, rpc, walletFor }) {
     const admissionEnabled = env.CLASH_ROYALE_REAL_STAKES_ENABLED === 'true' && tiers.length > 0;
     let escrow, feePayer, vault;
     try {
-        escrow = Keypair.fromSecretKey(bs58.decode(env.CLASH_ROYALE_ESCROW_SECRET || ''));
-        feePayer = Keypair.fromSecretKey(bs58.decode(env.CLASH_ROYALE_FEE_PAYER_SECRET || ''));
+        escrow = decodeKeypair(env.CLASH_ROYALE_ESCROW_SECRET);
+        feePayer = decodeKeypair(env.CLASH_ROYALE_FEE_PAYER_SECRET);
         vault = new PublicKey(env.OWNER_VAULT_ADDRESS);
         if (escrow.publicKey.equals(feePayer.publicKey) || escrow.publicKey.equals(vault) || feePayer.publicKey.equals(vault)) return null;
     } catch { return null; }

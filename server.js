@@ -1,6 +1,6 @@
 import express from 'express';
 import { createExternalGames } from './external-games/service.js';
-import { createClashPaidRuntime } from './external-games/sol-paid-runtime.js';
+import { createClashPaidRuntime, readClashWalletBalances } from './external-games/sol-paid-runtime.js';
 import { queueAdminFood } from './admin-food-pool.js';
 import { resolveSignatureSkin, applyValidatedSlitherSkin } from './signature-skins.js';
 import { applySurvivInputPayload } from './surviv-input.js';
@@ -9536,6 +9536,7 @@ app.get('/api/admin/dashboard/betting-history', authenticateAdmin, async (req, r
 
 app.get('/api/admin/dashboard/wallets', authenticateAdmin, async (req, res) => {
     try {
+        const clashWalletsPromise = readClashWalletBalances({ env: process.env, rpc: connection, solPrice: SOL_PRICE_USD });
         let mainHouse = null;
         if (HOUSE_WALLET_ADDRESS) {
             const lamports = await connection.getBalance(new solanaWeb3.PublicKey(HOUSE_WALLET_ADDRESS));
@@ -9632,6 +9633,7 @@ app.get('/api/admin/dashboard/wallets', authenticateAdmin, async (req, res) => {
             ownerVault,
             rewardWallet,
             tournamentWallet,
+            clashWallets: await clashWalletsPromise,
             roomPools,
             solPrice: SOL_PRICE_USD,
             devFreePlay: DEV_FREE_PLAY,
