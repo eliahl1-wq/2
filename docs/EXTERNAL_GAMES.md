@@ -26,7 +26,13 @@ The old `CLASH_ROYALE_VERIFY_TOKEN_ENABLED` setting is no longer used and can be
 
 ## Persistence and operational controls
 
-The private preview matches approved players without comparing trophy counts. Classic 1v1 and Triple Draft still use separate queues. Setting `EXTERNAL_GAMES_ADMIN_ONLY=false` does not open matchmaking to the public in this build.
+Classic 1v1 and Triple Draft use separate queues and do not compare trophy counts.
+
+### Public Free Demo rollout
+
+Use the public mode only once the intended Arenifi integration has been confirmed with Supercell, and once the backend's developer key can verify in-game API tokens through the official `verifytoken` endpoint. A successful player lookup or battle-log read does not prove that the key can do this. Verify end-to-end in staging using two ordinary accounts, including an existing private link if applicable. An upstream 403 blocks ownership verification; do not enable public access until it is resolved.
+
+Deploy the backend and frontend changes first. Drain active private matches, then in the backend set `EXTERNAL_GAMES_ENABLED=true`, `CLASH_ROYALE_ENABLED=true`, `EXTERNAL_GAMES_ADMIN_ONLY=false`, and `CLASH_ROYALE_PUBLIC_DEMO_ENABLED=true`. Keep both exact rule tuples and the backend API key. Both queues are visible to signed-in Arenifi users without a tester grant; explicit revocations still apply. Match rooms and operator tools remain access-controlled. Previously linked tags must be verified before queueing. Only the verification timestamp is saved, never the token. No paid entry, prize, payout, or wallet operation is enabled. To return to the private preview, drain matches, then set `EXTERNAL_GAMES_ADMIN_ONLY=true` and `CLASH_ROYALE_PUBLIC_DEMO_ENABLED=false`.
 
 On first enabled use, the backend creates `external_game_links`, `external_game_seats`, `external_game_matches`, `external_game_control`, `external_game_audit`, and `external_game_access` with their indexes. There is no migration of existing wallet, transaction or account data. The Mongo role needs access to create indexes/collections and use transactions. The link tag and consumed battle fingerprint each have unique indexes. Seat IDs are account IDs, so an account cannot queue or hold two matches. A transaction serializes queue creation, linking, ready checks and terminal updates across replicas. The verification worker leases due matches, with lease expiration permitting recovery after a restart.
 

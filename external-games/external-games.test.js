@@ -13,6 +13,7 @@ const a = '#P0Y', b = '#Q2L', c = '#R2G';
 const rule = { type: 'friendly', modeId: 123456, modeName: 'SyntheticTripleDraft' };
 const env = { EXTERNAL_GAMES_ENABLED: 'true', EXTERNAL_GAMES_ADMIN_ONLY: 'true', CLASH_ROYALE_ENABLED: 'true',
     EXTERNAL_GAMES_TESTER_IDS: B, CLASH_ROYALE_REAL_STAKES_ENABLED: 'true', CLASH_ROYALE_TRIPLE_DRAFT_RULE: JSON.stringify(rule) };
+const publicEnv = { ...env, EXTERNAL_GAMES_ADMIN_ONLY: 'false', CLASH_ROYALE_PUBLIC_DEMO_ENABLED: 'true' };
 const dates = {
     start: Date.parse('2026-11-20T12:00:00Z'), end: Date.parse('2026-11-20T12:12:00Z'),
 };
@@ -35,7 +36,7 @@ test('a verified match can settle before the 30-minute window ends, but only wit
     assert.equal(resultConfirmation(match, true, +match.battleUntil + 120_000).ready, true);
 });
 
-test('policy denies by default and public flag cannot override private access', () => {
+test('public demo is explicit, never grants admin access, and cannot enable SOL', () => {
     assert.equal(getExternalPolicy({}).enabled, false);
     assert.equal(getExternalPolicy({ ...env, EXTERNAL_GAMES_ADMIN_ONLY: 'false' }).enabled, false);
     const policy = getExternalPolicy(env);
@@ -44,10 +45,27 @@ test('policy denies by default and public flag cannot override private access', 
     assert.equal(policy.allow(C, false), false);
     assert.equal(policy.realStakesRequested, true);
     assert.equal(policy.realStakes, false);
+    assert.equal(getExternalPolicy({ ...publicEnv, EXTERNAL_GAMES_ADMIN_ONLY: 'true' }).publicDemo, false);
+    assert.equal(getExternalPolicy({ ...publicEnv, CLASH_ROYALE_ENABLED: 'false' }).enabled, false);
+    const publicPolicy = getExternalPolicy(publicEnv);
+    assert.ok(publicPolicy.enabled && publicPolicy.publicDemo && publicPolicy.allow(C, false));
+    assert.equal(publicPolicy.realStakes, false);
     const adminOnly = getExternalPolicy({ ...env, EXTERNAL_GAMES_TESTER_IDS: '' });
     assert.equal(adminOnly.allow(B, false), false);
     assert.equal(parseBattleRule('{"modeId":72000194}'), null);
     assert.equal(parseBattleRule(JSON.stringify({ ...rule, type: 'ladder' })), null);
+});
+
+test('ownership verification posts over the official API and fails closed on denial', async () => {
+    const provider = createClashRoyaleAdapter({ apiKey: 'fixture', fetchImpl: async (url, init) => {
+        assert.equal(url, 'https://api.clashroyale.com/v1/players/%23P0Y/verifytoken');
+        assert.equal(init.method, 'POST');
+        const { token } = JSON.parse(init.body);
+        return token === 'allow' ? json({ status: 'ok', tag: a }) : token === 'wrong' ? json({ status: 'invalid' }) : json({}, 403);
+    } });
+    await provider.proveOwnership(a, 'allow');
+    await assert.rejects(provider.proveOwnership(a, 'wrong'), { code: 'TOKEN_REJECTED' });
+    await assert.rejects(provider.proveOwnership(a, 'denied'), { code: 'PROVIDER_VERIFY_TOKEN_ACCESS_DENIED' });
 });
 
 test('tag validation, replay identity and provider-perspective independent crown score', () => {
@@ -218,6 +236,40 @@ test('admin grants and revokes access without giving the tester admin privileges
         assert.equal((await call(A, '/admin/access', 'POST', { userId: B, active: false })).status, 200);
         assert.equal(await service.hasAccess(B, false), false);
         assert.deepEqual(events.map(evt => evt.event), ['tester_approved', 'tester_revoked']);
+    });
+});
+
+test('ordinary accounts may access public Free Demo but cannot queue with an unverified tag', async () => {
+    const stored = { active: true, profile: { tag: c } };
+    const settings = { paused: false };
+    const collections = {
+        external_game_links: { findOne: async () => stored, updateOne: async (_query, { $set }) => Object.assign(stored, $set) },
+        external_game_seats: { findOne: async () => null },
+        external_game_control: { updateOne: async () => {}, findOneAndUpdate: async () => settings },
+        external_game_access: { findOne: async ({ _id }) => _id === B ? { active: false } : null },
+        external_game_audit: { insertOne: async event => assert.equal(event.token, undefined) },
+    };
+    const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
+    const connection = { db, readyState: 1, getClient: () => ({ withSession: fn => fn({ withTransaction: work => work() }) }) };
+    const adapter = { health: () => ({ configured: true }), profile: async tag => ({ tag }),
+        proveOwnership: async (_tag, token) => { if (token !== 'allow') throw Object.assign(new Error('Rejected'), { status: 422 }); } };
+    const service = createExternalGames({ User, isAdmin, env: publicEnv, connection, adapter });
+    await withHttp(service, async call => {
+        assert.equal(await service.hasAccess(C, false), true);
+        assert.equal(await service.hasAccess(B, false), false);
+        assert.equal((await call(null, '/profile', 'POST', { tag: c })).status, 404);
+        assert.equal((await call(C, '/admin')).status, 404);
+        assert.equal((await call(C, '/queue', 'POST', { entry: 'sol' })).status, 403);
+        const queued = await call(C, '/queue', 'POST', { entry: 'free' });
+        assert.equal(queued.status, 409);
+        assert.match((await queued.json()).message, /Verify ownership/);
+        assert.equal((await call(C, '/link', 'POST', { tag: c, token: 'wrong' })).status, 422);
+        assert.equal(stored.verifiedAt, undefined);
+        const linked = await call(C, '/link', 'POST', { tag: c, token: 'allow' });
+        assert.equal(linked.status, 200);
+        assert.equal((await linked.json()).token, undefined);
+        assert.ok(stored.verifiedAt instanceof Date);
+        assert.equal(stored.token, undefined);
     });
 });
 

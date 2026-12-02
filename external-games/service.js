@@ -28,13 +28,14 @@ function clashMode(value = TRIPLE_DRAFT) {
 export function getExternalPolicy(env = process.env) {
     const testers = new Set(String(env.EXTERNAL_GAMES_TESTER_IDS || '').split(',').map(x => x.trim().toLowerCase()).filter(x => idPattern.test(x)));
     const adminOnly = env.EXTERNAL_GAMES_ADMIN_ONLY == null || bool(env.EXTERNAL_GAMES_ADMIN_ONLY);
+    const publicDemo = env.EXTERNAL_GAMES_ADMIN_ONLY === 'false' && bool(env.CLASH_ROYALE_PUBLIC_DEMO_ENABLED);
     return {
-        // An explicit attempt to make this public disables access rather than granting it.
-        enabled: bool(env.EXTERNAL_GAMES_ENABLED) && bool(env.CLASH_ROYALE_ENABLED) && adminOnly,
-        requireTrophyBand: !adminOnly,
+        enabled: bool(env.EXTERNAL_GAMES_ENABLED) && bool(env.CLASH_ROYALE_ENABLED) && (adminOnly || publicDemo),
+        publicDemo,
+        requireTrophyBand: false,
         realStakesRequested: bool(env.CLASH_ROYALE_REAL_STAKES_ENABLED),
         realStakes: false,
-        allow: (id, admin) => admin || testers.has(String(id).toLowerCase()),
+        allow: (id, admin) => admin || (publicDemo && idPattern.test(String(id))) || testers.has(String(id).toLowerCase()),
         rules: {
             [TRIPLE_DRAFT]: parseBattleRule(env.CLASH_ROYALE_TRIPLE_DRAFT_RULE),
             [CLASSIC]: parseBattleRule(env.CLASH_ROYALE_CLASSIC_1V1_RULE),
@@ -123,7 +124,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         for (const player of players) {
             const actor = await identity(player.id, opt);
             const link = await db.links.findOne({ _id: player.id, active: true, 'profile.tag': player.tag }, opt);
-            if (!actor || !link) return false;
+            if (!actor || !link || (policy.publicDemo && !link.verifiedAt)) return false;
         }
         return true;
     }
@@ -198,18 +199,20 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const losses = stats.reduce((sum, row) => sum + row.count, 0) - wins - draws;
         const health = provider.health();
         const { playerId, ...linkedProfile } = link?.profile || {};
-        return { self: actor.id, admin: actor.admin, profile: link?.active ? { ...linkedProfile, linkedAt: link.linkedAt || link.createdAt } : null,
+        return { self: actor.id, admin: actor.admin, publicDemo: policy.publicDemo, profile: link?.active ? { ...linkedProfile, linkedAt: link.linkedAt || link.createdAt } : null,
+            needsOwnershipProof: policy.publicDemo && !link?.verifiedAt,
             canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
             paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
             realStakes: false, queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
             match: publicMatch(requestedRoom || match, actor.id, !!requestedRoom), serverNow: new Date(clock()), history: history.map(row => publicMatch(row)), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
-    async function linkAccount(actor, tag) {
+    async function linkAccount(actor, tag, token) {
         const db = await prepare();
         const [existing, seat] = await Promise.all([db.links.findOne({ _id: actor.id }), db.seats.findOne({ _id: actor.id })]);
         if (seat) throw conflict('Leave matchmaking before changing your linked account.');
         if (existing && existing.profile.tag !== tag) throw conflict('This Arenifi account already has a permanent player tag.');
+        if (policy.publicDemo) await provider.proveOwnership(tag, token);
         const profile = await provider.profile(tag, { fresh: true });
         try {
             return await transaction(async (db, opt) => {
@@ -218,7 +221,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 const latest = await db.links.findOne({ _id: actor.id }, opt);
                 if (latest && latest.profile.tag !== tag) throw conflict('This Arenifi account already has a permanent player tag.');
                 const linkedAt = new Date(clock());
-                await db.links.updateOne({ _id: actor.id }, { $set: { profile, active: true, linkedAt }, $setOnInsert: { createdAt: linkedAt } }, { ...opt, upsert: true });
+                await db.links.updateOne({ _id: actor.id }, { $set: { profile, active: true, linkedAt, ...(policy.publicDemo && { verifiedAt: linkedAt }) }, $setOnInsert: { createdAt: linkedAt } }, { ...opt, upsert: true });
                 await auditEvent(db, opt, actor.id, latest ? 'relinked' : 'linked', { tag });
                 return { ...profile, linkedAt };
             });
@@ -238,6 +241,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 return;
             }
             const link = await db.links.findOne({ _id: actor.id, active: true }, opt);
+            if (policy.publicDemo && link && !link.verifiedAt) throw conflict('Verify ownership of your Clash Royale player tag first.');
             if (!link || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
             const now = clock();
             await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile, joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
@@ -441,7 +445,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             });
         route('get', '/state', (req, actor) => snapshot(actor, req.query.room, clashMode(req.query.mode)), { limit: 180 });
         route('post', '/profile', req => provider.profile(normalizeTag(req.body?.tag)), { limit: 12 });
-        route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag)), { limit: 6 });
+        route('post', '/link', (req, actor) => linkAccount(actor, normalizeTag(req.body?.tag), req.body?.token), { limit: 6 });
         route('post', '/unlink', (_req, actor) => transaction(async (db, opt) => {
             if (!await hasAccess(actor.id, actor.admin, opt)) throw blocked();
             if (await db.seats.findOne({ _id: actor.id }, opt)) throw conflict('Leave matchmaking before disconnecting.');
