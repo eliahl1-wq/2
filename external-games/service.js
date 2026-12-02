@@ -3,9 +3,14 @@ import { createClashRoyaleAdapter, externalError, normalizeTag, parseBattleRule 
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
 
 const MIN = 60_000;
-const LIVE = ['ready', 'baseline', 'battle'];
+const ROOM_SETUP_MS = 20 * MIN;
+const BATTLE_WINDOW_MS = 30 * MIN;
+const RESULT_GRACE_MS = 2 * MIN;
+const RESULT_RECHECK_MS = 15_000;
+const LIVE = ['ready', 'baseline', 'armed', 'battle'];
 const TRANSITIONS = {
-    ready: ['baseline', 'cancelled', 'expired'], baseline: ['battle', 'cancelled', 'expired'],
+    ready: ['baseline', 'cancelled', 'expired'], baseline: ['armed', 'cancelled', 'expired'],
+    armed: ['battle', 'cancelled', 'expired'],
     battle: ['completed', 'expired', 'disputed'],
 };
 const blocked = () => externalError(404, 'Not found.');
@@ -53,10 +58,16 @@ export function choosePair(seats, now, { requireTrophyBand = true } = {}) {
     return null;
 }
 
+export function resultConfirmation(match, consistent, now) {
+    const confirmedAt = match.confirmedAt || (consistent ? new Date(now) : null);
+    const finalizeAfter = Math.min(confirmedAt ? +confirmedAt + RESULT_RECHECK_MS : Infinity, +match.battleUntil + RESULT_GRACE_MS);
+    return { confirmedAt, ready: Boolean(consistent && now >= finalizeAfter) };
+}
+
 export function createExternalGames({ connection, User, isAdmin, env = process.env, clock = Date.now, adapter } = {}) {
     const policy = getExternalPolicy(env);
     const provider = adapter || createClashRoyaleAdapter({ apiKey: env.CLASH_ROYALE_API_KEY });
-    const windowMs = 12 * MIN, resultGraceMs = 2 * MIN, recoveryMs = 5 * MIN;
+    const recoveryMs = 5 * MIN;
     let initialized;
     function prepare() {
         if (connection.readyState !== 1) throw externalError(503, 'Private matchmaking database is unavailable.');
@@ -128,7 +139,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             friendInvites: (match.friendInvites || []).filter(invite => +invite.expiresAt > now),
             chat: match.chat || [], abortVotes: match.abortVotes || [], canAbort: canAbortRoom(match, now),
         } : null;
-        return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice, ...(room && { room }) };
+        return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts,
+            startVotes: match.startVotes || [], resultPending: state === 'battle' && Boolean(match.confirmedAt),
+            resultSeen: state === 'battle' && Boolean(match.evidence?.length), practice: !!practice, ...(room && { room }) };
     }
 
     async function finish(db, opt, match, state, reason, extra = {}) {
@@ -157,7 +170,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             for (const player of players) if (!await eligiblePlayers([player], db, opt)) await db.seats.deleteOne({ _id: player.id }, opt);
             return;
         }
-        const date = new Date(now), deadline = new Date(now + 4 * MIN), matchId = randomUUID();
+        const date = new Date(now), deadline = new Date(now + ROOM_SETUP_MS), matchId = randomUUID();
         const recentPairCount = await db.matches.countDocuments({ 'players.id': { $all: players.map(p => p.id) },
             state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
         await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: 'free', state: 'ready', players, joined: [], ready: [],
@@ -267,6 +280,37 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         });
     }
 
+    async function startMatch(actor, matchId) {
+        if (!roomPattern.test(matchId)) throw blocked();
+        return transaction(async (db, opt, settings) => {
+            const match = await db.matches.findOne({ _id: matchId, 'players.id': actor.id }, opt);
+            if (!match || !await hasAccess(actor.id, actor.admin, opt)) throw blocked();
+            if (match.state === 'battle' && match.startVotes?.includes(actor.id)) return { ok: true };
+            const now = clock();
+            if (settings.paused || match.state !== 'armed' || +match.deadline <= now || match.abortVotes?.length) {
+                throw conflict('This match is not ready to start.');
+            }
+            const ids = match.players.map(player => player.id);
+            if (new Set(ids).size !== 2 || !ids.every(id => match.ready.includes(id))) throw conflict('Both players must mark ready first.');
+            const startVotes = [...new Set([...(match.startVotes || []), actor.id])].filter(id => ids.includes(id));
+            if (!ids.every(id => startVotes.includes(id))) {
+                await db.matches.updateOne({ _id: matchId }, { $set: { startVotes } }, opt);
+                return { ok: true };
+            }
+            if (!await eligiblePlayers(match.players, db, opt)) {
+                await finish(db, opt, match, 'cancelled', 'link_unavailable');
+                return { ok: true };
+            }
+            const opened = clock();
+            const opensAt = new Date(Math.ceil((opened + 3000) / 1000) * 1000);
+            const battleUntil = new Date(+opensAt + BATTLE_WINDOW_MS);
+            const next = nextMatchState({ ...match, startVotes }, 'battle', opened);
+            await db.matches.replaceOne({ _id: matchId }, { ...next, opensAt, battleUntil, deadline: battleUntil, evidence: [],
+                lastProviderError: null, lease: null, leaseUntil: new Date(0), nextCheck: new Date(+opensAt + RESULT_RECHECK_MS) }, opt);
+            return { ok: true };
+        });
+    }
+
     async function updateAbort(db, opt, match, actorId, requested) {
         if (!canAbortRoom(match, clock())) throw conflict('This match can no longer be aborted.');
         const { votes, unanimous } = roomAbortVote(match, actorId, requested);
@@ -306,9 +350,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         { $set: { lease, leaseUntil: new Date(now + 40_000) }, $inc: { attempts: 1 } }, { returnDocument: 'after', sort: { nextCheck: 1 } });
         if (!match) return;
         let logs, errorCode;
-        const expired = () => match.state === 'battle' ? clock() >= +match.battleUntil + resultGraceMs + recoveryMs : clock() >= +match.deadline;
-        const observedAfterGrace = match.state === 'battle' && now >= +match.battleUntil + resultGraceMs;
-        if (match.state !== 'ready' && !expired()) {
+        const expired = () => match.state === 'battle' ? clock() >= +match.battleUntil + RESULT_GRACE_MS + recoveryMs : clock() >= +match.deadline;
+        if (['battle', 'baseline'].includes(match.state) && !expired()) {
             try { logs = await Promise.all(match.players.map(p => provider.battles(p.tag))); }
             catch (error) { errorCode = error.code || 'PROVIDER_ERROR'; }
         }
@@ -318,6 +361,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 if (!current) return;
                 if (replayed) return finish(db, opt, current, 'disputed', 'battle_already_claimed');
                 if (current.state === 'ready') return finish(db, opt, current, 'expired', 'ready_timeout');
+                if (current.state === 'armed') return finish(db, opt, current, 'expired', 'start_not_confirmed');
                 if (expired()) return finish(db, opt, current, current.state === 'battle' && current.evidence?.length ? 'disputed' : 'expired', errorCode || current.lastProviderError || 'verification_timeout');
                 if (!logs) {
                     await db.matches.updateOne({ _id: current._id }, { $set: { lastProviderError: errorCode, leaseUntil: new Date(0), nextCheck: new Date(clock() + 15_000) } }, opt);
@@ -334,24 +378,27 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                     }
                     const tags = current.players.map(p => p.tag);
                     const baseline = [...new Set(logs.flatMap(log => log.map(row => provider.normalizeBattle(row, tags, current.rule)?.fingerprint).filter(Boolean)))];
-                    const opensAt = new Date(Math.ceil((clock() + 2000) / 1000) * 1000);
-                    await db.matches.replaceOne({ _id: current._id }, { ...nextMatchState(current, 'battle', clock()), baseline, opensAt,
-                        battleUntil: new Date(+opensAt + windowMs), deadline: new Date(+opensAt + windowMs), evidence: [],
-                        lastProviderError: null, leaseUntil: new Date(0), nextCheck: new Date(+opensAt + 15_000) }, opt);
+                    const deadline = new Date(clock() + 5 * MIN);
+                    await db.matches.replaceOne({ _id: current._id }, { ...nextMatchState(current, 'armed', clock()), baseline, startVotes: [],
+                        deadline, lastProviderError: null, leaseUntil: new Date(0), nextCheck: deadline }, opt);
                     return;
                 }
                 const { evidence, ambiguous } = provider.mergeEvidence(current.evidence, logs, current);
                 if (ambiguous) return finish(db, opt, current, 'disputed', 'ambiguous_evidence', { evidence });
                 const [battle] = evidence;
-                const fresh = observedAfterGrace ? provider.mergeEvidence([], logs, current) : null;
-                if (fresh?.evidence.length === 1 && fresh.evidence[0].fingerprint === battle?.fingerprint
-                    && fresh.evidence[0].sources === 3 && battle?.sources === 3 && battle.score) {
+                const fresh = provider.mergeEvidence([], logs, current);
+                const consistent = fresh.evidence.length === 1 && fresh.evidence[0].fingerprint === battle?.fingerprint
+                    && fresh.evidence[0].sources === 3 && battle?.sources === 3 && battle.score;
+                // The longer start window should not hold up an already visible result. Recheck both
+                // official logs after the grace period; ambiguity/replay checks still run first.
+                const { confirmedAt, ready } = resultConfirmation(current, consistent, now);
+                if (ready) {
                     const winnerId = current.players.find(p => p.tag === battle.winnerTag)?.id ?? null;
                     const orderedTags = current.players.map(p => p.tag).sort((a, b) => a.localeCompare(b));
                     return finish(db, opt, current, 'completed', null, { evidence, fingerprint: battle.fingerprint,
                         result: { winnerId, scores: Object.fromEntries(current.players.map(p => [p.id, battle.score[orderedTags.indexOf(p.tag)]])), verifiedAt: new Date(clock()), battleAt: new Date(battle.at) } });
                 }
-                await db.matches.updateOne({ _id: current._id }, { $set: { evidence, lastProviderError: null, leaseUntil: new Date(0), nextCheck: new Date(clock() + 15_000) } }, opt);
+                await db.matches.updateOne({ _id: current._id }, { $set: { evidence, confirmedAt, lastProviderError: null, leaseUntil: new Date(0), nextCheck: new Date(clock() + 15_000) } }, opt);
             });
         }
         try { await commit(); } catch (error) {
@@ -415,6 +462,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             return snapshot(actor);
         }, { limit: 12 });
         route('post', '/matches/:matchId/join', (req, actor) => joinMatch(actor, req.params.matchId), { limit: 12 });
+        route('post', '/matches/:matchId/start', (req, actor) => startMatch(actor, req.params.matchId), { limit: 12 });
         route('post', '/matches/:matchId/ready', async (req, actor) => {
             if (!roomPattern.test(req.params.matchId)) throw blocked();
             if (typeof req.body?.accept !== 'boolean') throw externalError(400, 'Choose accept or decline.');
@@ -452,7 +500,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }, { admin: true, limit: 10 });
         route('get', '/admin', async req => {
             const db = await prepare();
-            const state = ['ready', 'baseline', 'battle', 'completed', 'disputed', 'cancelled', 'expired'].includes(req.query.state) ? req.query.state : null;
+            const state = [...LIVE, 'completed', 'disputed', 'cancelled', 'expired'].includes(req.query.state) ? req.query.state : null;
             const userId = idPattern.test(String(req.query.userId || '')) ? String(req.query.userId).toLowerCase() : null;
             const [matches, queued, links, audit, settings] = await Promise.all([
                 db.matches.find({ ...(state ? { state } : {}), ...(userId ? { 'players.id': userId } : {}) }, { projection: { friendInvites: 0, chat: 0 } }).sort({ createdAt: -1 }).limit(40).toArray(),

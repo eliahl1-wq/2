@@ -5,7 +5,7 @@ import { MongoClient } from 'mongodb';
 import { randomUUID } from 'node:crypto';
 import { createClashRoyaleAdapter, mergeEvidence, normalizeBattle, normalizeTag, parseBattleRule } from './clash-royale.js';
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
-import { choosePair, createExternalGames, getExternalPolicy, nextMatchState } from './service.js';
+import { choosePair, createExternalGames, getExternalPolicy, nextMatchState, resultConfirmation } from './service.js';
 
 const A = '000000000000000000000001', B = '000000000000000000000002', C = '000000000000000000000003';
 const a = '#P0Y', b = '#Q2L', c = '#R2G';
@@ -22,6 +22,18 @@ const battle = ({ tag = a, other = b, crowns = 2, opponentCrowns = 1, battleTime
 const reverse = params => battle({ tag: b, other: a, crowns: 1, opponentCrowns: 2, ...params });
 const match = { players: [{ tag: a }, { tag: b }], opensAt: dates.start, battleUntil: dates.end, baseline: [], rule };
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+
+test('a verified match can settle before the 30-minute window ends, but only with fresh agreement', () => {
+    const match = { battleUntil: new Date(30 * 60_000) };
+    const first = resultConfirmation(match, true, 60_000);
+    assert.equal(+first.confirmedAt, 60_000);
+    assert.equal(first.ready, false);
+    const pending = { ...match, confirmedAt: first.confirmedAt };
+    assert.equal(resultConfirmation(pending, true, 74_999).ready, false);
+    assert.equal(resultConfirmation(pending, false, 75_000).ready, false);
+    assert.equal(resultConfirmation(pending, true, 75_000).ready, true);
+    assert.equal(resultConfirmation(match, true, +match.battleUntil + 120_000).ready, true);
+});
 
 test('policy denies by default and public flag cannot override private access', () => {
     assert.equal(getExternalPolicy({}).enabled, false);
@@ -270,13 +282,31 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             assert.equal((await state(call, A)).match.state, 'baseline');
             const restarted = build();
             await restarted.tick();
-            assert.equal((await state(call, A)).match.state, 'battle');
+            const start = `/matches/${left.match.id}/start`;
+            assert.equal((await state(call, A)).match.state, 'armed');
+            assert.equal((await call(C, start, 'POST', {})).status, 404);
+            assert.equal((await call(A, start, 'POST', {})).status, 200);
+            assert.equal((await call(A, start, 'POST', {})).status, 200);
+            const armed = (await state(call, A)).match;
+            assert.equal(armed.state, 'armed');
+            assert.equal(armed.opensAt, undefined);
+            assert.deepEqual(armed.startVotes, [A]);
+            assert.equal((await call(B, start, 'POST', {})).status, 200);
+            const opened = (await state(call, A)).match;
+            assert.equal(opened.state, 'battle');
+            assert.equal(+new Date(opened.battleUntil) - +new Date(opened.opensAt), 30 * 60_000);
             assert.equal((await call(A, ready, 'POST', { accept: false })).status, 409);
-            logs = { [a]: [battle()], [b]: [reverse()] };
+            logs = { [a]: [battle()], [b]: [] };
             now += 3 * 60_000;
             await restarted.tick();
-            assert.equal((await state(call, A)).match.state, 'battle');
-            now += 11 * 60_000 + 20_000;
+            assert.equal((await state(call, A)).match.resultSeen, true);
+            assert.equal((await state(call, A)).match.resultPending, false);
+            logs[b] = [reverse()];
+            now += 15_000;
+            await restarted.tick();
+            assert.equal((await state(call, A)).match.resultPending, true);
+            now += 15_000;
+            assert.ok(now < +new Date(opened.battleUntil));
             await Promise.all([service.tick(), restarted.tick()]);
             const after = await state(call, A);
             assert.equal(after.stats.wins, 1);
@@ -302,7 +332,8 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             assert.equal((await state(call, A)).history[0].state, 'cancelled');
             await queue(A); await queue(B);
             const expires = (await state(call, A)).match;
-            now += 4 * 60_000 + 1000;
+            assert.equal(+new Date(expires.deadline) - +new Date(expires.createdAt), 20 * 60_000);
+            now += 20 * 60_000 + 1000;
             await restarted.tick();
             assert.equal((await state(call, A)).history.find(row => row.id === expires.id).state, 'expired');
 
@@ -312,6 +343,7 @@ test('replica-set integration: linking, concurrent matchmaking, restart, replay 
             for (const id of [A, B]) assert.equal((await call(id, `/matches/${next.id}/join`, 'POST', {})).status, 200);
             for (const id of [A, B]) assert.equal((await call(id, `/matches/${next.id}/ready`, 'POST', { accept: true })).status, 200);
             await restarted.tick();
+            for (const id of [A, B]) assert.equal((await call(id, `/matches/${next.id}/start`, 'POST', {})).status, 200);
             now += 30_000;
             const timestamp = new Date(now).toISOString().replace(/-|:/g, '');
             logs = { [a]: [battle({ battleTime: timestamp })], [b]: [reverse({ battleTime: timestamp, crowns: 3 })] };

@@ -37,7 +37,7 @@ export function roomChatText(input) {
 }
 
 export function canAbortRoom(match, now) {
-    return !match.practice && ['ready', 'baseline'].includes(match.state) && +new Date(match.deadline) > now;
+    return !match.practice && ['ready', 'baseline', 'armed'].includes(match.state) && +new Date(match.deadline) > now;
 }
 
 export function roomAbortVote(match, actorId, requested) {
