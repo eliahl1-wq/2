@@ -118,16 +118,17 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     }
 
     const auditEvent = (db, opt, id, event, fields = {}) => db.audit.insertOne({ id, event, at: new Date(clock()), ...fields }, opt);
-    function publicMatch(match) {
+    function publicMatch(match, viewerId, includeRoom = false) {
         if (!match) return null;
         const { _id, state, mode, players, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice } = match;
         const visiblePlayers = players.map(({ playerId, ...player }) => player);
         const now = clock();
-        const room = LIVE.includes(state) && !practice ? {
+        const joined = match.joined || players.map(player => player.id);
+        const room = includeRoom && joined.includes(viewerId) && LIVE.includes(state) && !practice ? {
             friendInvites: (match.friendInvites || []).filter(invite => +invite.expiresAt > now),
             chat: match.chat || [], abortVotes: match.abortVotes || [], canAbort: canAbortRoom(match, now),
         } : null;
-        return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice, ...(room && { room }) };
+        return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts, practice: !!practice, ...(room && { room }) };
     }
 
     async function finish(db, opt, match, state, reason, extra = {}) {
@@ -159,7 +160,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const date = new Date(now), deadline = new Date(now + 4 * MIN), matchId = randomUUID();
         const recentPairCount = await db.matches.countDocuments({ 'players.id': { $all: players.map(p => p.id) },
             state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
-        await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: 'free', state: 'ready', players, ready: [],
+        await db.matches.insertOne({ _id: matchId, provider: provider.id, mode, entry: 'free', state: 'ready', players, joined: [], ready: [],
             hostId: players[0].id, rule, createdAt: date, updatedAt: date, deadline, nextCheck: deadline, attempts: 0,
             risk: recentPairCount >= 3 ? ['repeated_pair'] : [], audit: [{ state: 'ready', at: date }] }, opt);
         await db.seats.updateMany({ _id: { $in: players.map(p => p.id) } }, { $set: { state: 'matched', matchId } }, opt);
@@ -188,7 +189,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
             paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
             realStakes: false, queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt } : null,
-            match: publicMatch(requestedRoom || match), serverNow: new Date(clock()), history: history.map(publicMatch), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
+            match: publicMatch(requestedRoom || match, actor.id, !!requestedRoom), serverNow: new Date(clock()), history: history.map(row => publicMatch(row)), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
     async function linkAccount(actor, tag) {
@@ -240,6 +241,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (+match.deadline <= clock()) return finish(db, opt, match, 'expired', 'ready_timeout');
             if (settings.paused) return finish(db, opt, match, 'cancelled', 'matchmaking_paused');
             if (!accept) return updateAbort(db, opt, match, actor.id, true);
+            if (match.joined && match.joined.length !== 2) throw conflict('Both players must accept the match before marking ready.');
             if (match.abortVotes?.length) throw conflict('Resolve the abort request before marking ready.');
             const ready = [...new Set([...match.ready, actor.id])];
             if (ready.length !== 2) {
@@ -249,6 +251,19 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (!await eligiblePlayers(match.players, db, opt)) return finish(db, opt, match, 'cancelled', 'link_unavailable');
             const next = nextMatchState({ ...match, ready, audit: [...match.audit, { state: 'ready', actor: actor.id, at: new Date(clock()), reason: 'accepted' }] }, 'baseline', clock());
             await db.matches.replaceOne({ _id: matchId }, { ...next, deadline: new Date(clock() + MIN), nextCheck: new Date(clock()) }, opt);
+        });
+    }
+
+    async function joinMatch(actor, matchId) {
+        if (!roomPattern.test(matchId)) throw blocked();
+        return transaction(async (db, opt, settings) => {
+            const match = await db.matches.findOne({ _id: matchId, 'players.id': actor.id }, opt);
+            if (!match || !await hasAccess(actor.id, actor.admin, opt)) throw blocked();
+            if (settings.paused || match.state !== 'ready' || +match.deadline <= clock()) throw conflict('This match can no longer be accepted.');
+            if (match.joined && !match.joined.includes(actor.id)) {
+                await db.matches.updateOne({ _id: matchId }, { $addToSet: { joined: actor.id } }, opt);
+            }
+            return { ok: true };
         });
     }
 
@@ -264,6 +279,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         return transaction(async (db, opt) => {
             const match = await db.matches.findOne({ _id: matchId, 'players.id': actor.id }, opt);
             if (!match || match.practice || !await hasAccess(actor.id, actor.admin, opt)) throw blocked();
+            if (match.joined && !match.joined.includes(actor.id)) throw conflict('Accept the match to use its room.');
             if (!LIVE.includes(match.state) || +match.deadline <= clock()) throw conflict('This match room has closed.');
             if (action === 'abort') {
                 if (typeof input !== 'boolean') throw externalError(400, 'Choose whether to request an abort.');
@@ -398,6 +414,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             });
             return snapshot(actor);
         }, { limit: 12 });
+        route('post', '/matches/:matchId/join', (req, actor) => joinMatch(actor, req.params.matchId), { limit: 12 });
         route('post', '/matches/:matchId/ready', async (req, actor) => {
             if (!roomPattern.test(req.params.matchId)) throw blocked();
             if (typeof req.body?.accept !== 'boolean') throw externalError(400, 'Choose accept or decline.');
