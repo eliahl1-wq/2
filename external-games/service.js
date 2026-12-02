@@ -190,7 +190,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const busyTags = policy.publicDemo ? new Set((await db.matches.find({ state: { $in: LIVE } }, { ...opt, projection: { 'players.tag': 1 } }).limit(6).toArray())
             .flatMap(match => match.players.map(player => player.tag))) : null;
         const available = queued.filter(row => (!busyTags || !busyTags.has(row.profile.tag)) && (!row.stakeLamports
-            || (payments?.admissionEnabled && payments.allowed(row._id, row.profile.tag) && payments.tiers.some(t => t.stakeLamports === row.stakeLamports))));
+            || (payments?.admissionEnabled && payments.tiers.some(t => t.stakeLamports === row.stakeLamports))));
         const picked = choosePair(available, now, policy);
         if (!picked) return;
         const players = picked.map(row => ({ id: row._id, ...row.profile }));
@@ -233,7 +233,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const losses = stats.reduce((sum, row) => sum + row.count, 0) - wins - draws;
         const health = provider.health();
         const { playerId, ...linkedProfile } = link?.profile || {};
-        const realStakes = !!(payments?.admissionEnabled && link?.active && payments.allowed(actor.id, linkedProfile.tag));
+        const realStakes = !!payments?.admissionEnabled;
         return { self: actor.id, admin: actor.admin, publicDemo: policy.publicDemo, profile: link?.active ? { ...linkedProfile, linkedAt: link.linkedAt || link.createdAt } : null,
             canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
             paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
@@ -278,7 +278,6 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             }
             const link = await readLink(db, actor.id, opt);
             if (!link?.active || !await eligiblePlayers([{ id: actor.id, tag: link.profile.tag }], db, opt)) throw conflict('Link your Clash Royale player tag first.');
-            if (stake && !payments.allowed(actor.id, link.profile.tag)) throw externalError(403, 'This Clash profile is not approved for SOL matches.');
             if (stake && await db.matches.findOne({ entry: 'sol', 'players.id': actor.id, 'paid.closed': false }, opt)) throw conflict('Your previous SOL match is still being reconciled.');
             const now = clock();
             await db.seats.insertOne({ _id: actor.id, mode, state: 'queued', profile: link.profile, ...(stake && { stakeLamports: stake }), joinedAt: new Date(now), expiresAt: new Date(now + 10 * MIN) }, opt);
@@ -461,8 +460,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const participant = { _id: matchId, entry: 'sol', 'players.id': actor.id };
         function validate(match, settings) {
             if (!match) throw blocked();
-            const player = match.players.find(p => p.id === actor.id);
-            if (!sameCustody(match) || !payments.allowed(actor.id, player.tag) || settings?.paused || match.joined?.length !== 2
+            if (!sameCustody(match) || settings?.paused || match.joined?.length !== 2
                 || match.state !== 'ready' || +match.deadline - clock() < MIN || match.abortVotes?.length
                 || agreedLamports !== match.quote.stakeLamports) throw conflict('This SOL stake can no longer be confirmed.');
         }

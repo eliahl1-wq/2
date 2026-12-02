@@ -246,7 +246,7 @@ test('public Free Demo uses public tags without tokens or permanent tag claims a
         external_game_links: { findOne: async ({ _id }) => _id === A ? privateLink : null },
         external_game_public_links: { findOne: async ({ _id }) => stored.get(_id), updateOne: async ({ _id }, { $set }) => stored.set(_id, $set) },
         external_game_seats: { findOne: async ({ _id }) => queued.get(_id), insertOne: async row => queued.set(row._id, row), find: emptyCursor },
-        external_game_matches: { countDocuments: async () => 0, find: emptyCursor },
+        external_game_matches: { countDocuments: async () => 0, find: emptyCursor, findOne: async () => null },
         external_game_control: { updateOne: async () => {}, findOneAndUpdate: async () => settings },
         external_game_access: { findOne: async ({ _id }) => _id === B ? { active: false } : null },
         external_game_audit: { insertOne: async event => assert.equal(event.token, undefined) },
@@ -272,6 +272,11 @@ test('public Free Demo uses public tags without tokens or permanent tag claims a
         assert.equal(queued.get(C).profile.tag, a);
         assert.equal(privateLink.active, true);
     });
+    queued.delete(C);
+    const paidService = createExternalGames({ User, isAdmin, env: publicEnv, connection, adapter,
+        payments: { admissionEnabled: true, tiers: [quoteClashStake(20_000_000)] } });
+    await paidService.enqueue(await paidService.identity(C), 'sol', 'triple-draft', 20_000_000);
+    assert.equal(queued.get(C).stakeLamports, 20_000_000, 'ordinary public account can queue without a second approval or token');
 });
 
 test('paid rooms require two explicit confirmed stakes and an independent admin before disbursement', async () => {
@@ -308,7 +313,7 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
     const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
     const connection = { db, readyState: 1, getClient: () => ({ withSession: fn => fn({ withTransaction: work => work() }) }) };
     let planned = null;
-    const payments = { admissionEnabled: true, tiers: [quote], allowed: (id, tag) => [[B, b], [C, c]].some(([x, y]) => x === id && y === tag),
+    const payments = { admissionEnabled: true, tiers: [quote],
         escrowAddress: 'escrow', feePayerAddress: 'fees', platformVault: 'vault',
         prepareFunding: async (_match, playerId) => ({ state: 'pending', intent: { playerId, source: playerId }, wire: 'NEVER_EXPOSE' }),
         reconcileFunding: async attempt => ({ state: 'confirmed', hold: { matchId: id, playerId: attempt.intent.playerId, state: 'confirmed', amountLamports: quote.stakeLamports } }),

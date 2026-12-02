@@ -6,16 +6,15 @@ import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
 import { quoteClashStake } from './sol-settlement-plan.js';
 
 const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
+const DEFAULT_TIERS_LAMPORTS = [20_000_000, 50_000_000, 100_000_000];
 
 export function createClashPaidRuntime({ env, rpc, walletFor }) {
     if (env.DEV_FREE_PLAY === 'true') return null;
-    const accounts = new Map((env.CLASH_ROYALE_PAID_ACCOUNTS || '').split(',').map(entry => entry.trim().split(':'))
-        .filter(([id, tag]) => /^[a-f0-9]{24}$/.test(id) && /^#[0289PYLQGRJCUV]{3,15}$/.test(tag)));
-    const tiers = [...new Set((env.CLASH_ROYALE_PAID_STAKES_LAMPORTS || '').split(',').map(Number))].filter(value =>
+    const rawTiers = env.CLASH_ROYALE_PAID_STAKES_LAMPORTS?.trim();
+    const tiers = [...new Set(rawTiers ? rawTiers.split(',').map(Number) : DEFAULT_TIERS_LAMPORTS)].filter(value =>
         Number.isSafeInteger(value) && value >= 1_000_000 && value <= 1_000_000_000).sort((a, b) => a - b).slice(0, 4)
         .map(stake => quoteClashStake(stake)).filter(quote => quote.payoutLamports > quote.stakeLamports);
-    const admissionEnabled = env.CLASH_ROYALE_REAL_STAKES_ENABLED === 'true' && tiers.length > 0
-        && accounts.size >= 2 && new Set(accounts.values()).size === accounts.size;
+    const admissionEnabled = env.CLASH_ROYALE_REAL_STAKES_ENABLED === 'true' && tiers.length > 0;
     let escrow, feePayer, vault;
     try {
         escrow = Keypair.fromSecretKey(bs58.decode(env.CLASH_ROYALE_ESCROW_SECRET || ''));
@@ -24,9 +23,8 @@ export function createClashPaidRuntime({ env, rpc, walletFor }) {
         if (escrow.publicKey.equals(feePayer.publicKey) || escrow.publicKey.equals(vault) || feePayer.publicKey.equals(vault)) return null;
     } catch { return null; }
     const escrowAddress = escrow.publicKey.toBase58();
-    const allowed = (id, tag) => !!tag && accounts.get(id) === tag;
     return {
-        admissionEnabled, tiers, allowed, escrowAddress, feePayerAddress: feePayer.publicKey.toBase58(),
+        admissionEnabled, tiers, escrowAddress, feePayerAddress: feePayer.publicKey.toBase58(),
         async prepareFunding(match, playerId, now) {
             const wallet = await walletFor(playerId);
             if (!wallet || wallet.publicKey.equals(escrow.publicKey) || wallet.publicKey.equals(feePayer.publicKey) || wallet.publicKey.equals(vault)) return null;
