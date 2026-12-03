@@ -259,12 +259,19 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const health = provider.health();
         const { playerId, ...linkedProfile } = link?.profile || {};
         const realStakes = !!payments?.admissionEnabled;
+        const matchView = publicMatch(requestedRoom || match, actor.id, !!requestedRoom);
+        const ownerProof = requestedRoom ? await ownerTestProof(requestedRoom) : null;
+        if (ownerProof && matchView?.paid) {
+            const index = requestedRoom.players.findIndex(p => p.id === actor.id);
+            if (index >= 0) matchView.paid.ownerTest = { consented: ownerProof.consented[index],
+                destination: requestedRoom.paid.vault };
+        }
         return { self: actor.id, admin: actor.admin, publicDemo: policy.publicDemo, profile: link?.active ? { ...linkedProfile, linkedAt: link.linkedAt || link.createdAt } : null,
             canQueue: !settings.paused && !!policy.rules[mode] && health.configured,
             paused: settings.paused, ruleReady: !!policy.rules[mode], configured: health.configured,
             realStakes, ...(realStakes && { paidTiers: payments.quoteTiers() }),
             queue: seat?.state === 'queued' ? { mode: seat.mode || TRIPLE_DRAFT, joinedAt: seat.joinedAt, expiresAt: seat.expiresAt, stakeUsd: seat.stakeUsd } : null,
-            match: publicMatch(requestedRoom || match, actor.id, !!requestedRoom), serverNow: new Date(clock()), history: history.map(row => publicMatch(row)), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
+            match: matchView, serverNow: new Date(clock()), history: history.map(row => publicMatch(row)), stats: { wins, losses, draws, winRate: wins + losses ? Math.round(100 * wins / (wins + losses)) : null } };
     }
 
     async function linkAccount(actor, tag) {
@@ -560,14 +567,91 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         return { canRecheck: true, verifiedDecision };
     }
 
-    async function recoverEscrowMatch(actor, matchId, action) {
+    function ownerTestFunding(match) {
+        const { paid, players } = match;
+        if (!paid || !sameCustody(match) || match.state !== 'completed' || paid.closed === true
+            || paid.settlementSignature || paid.decision != null || !['awaiting_review', 'funding_review'].includes(paid.status)
+            || players?.length !== 2 || new Set(players.map(p => p.id)).size !== 2
+            || players.some(p => !idPattern.test(p.id) || typeof p.tag !== 'string')
+            || automaticPaidDecision(match) || Object.keys(paid.funding || {}).length !== 2) return null;
+        const attempts = players.map(p => paid.funding[p.id]);
+        if (attempts.some((a, i) => a?.state !== 'confirmed' || !a.signature || !a.hold || a.hold.reference !== a.signature
+            || a.intent?.playerId !== players[i].id || a.intent?.escrow !== paid.escrow || !a.intent?.source
+            || a.intent?.matchId !== match._id || a.intent?.amountLamports !== match.quote?.stakeLamports)
+            || attempts[0].intent.source === attempts[1].intent.source) return null;
+        try {
+            const plan = planClashSettlement({ matchId: match._id, playerIds: players.map(p => p.id),
+                quote: match.quote, holds: attempts.map(a => a.hold), state: 'cancelled' });
+            return plan.status === 'planned' ? attempts : null;
+        } catch { return null; }
+    }
+
+    async function ownerTestProof(match, opt = {}) {
+        const attempts = ownerTestFunding(match);
+        if (!attempts || !User) return null;
+        const users = await Promise.all(match.players.map(p =>
+            User.findById(p.id).select('_id username isOwnerAccount depositAddress').lean()));
+        if (users.some((u, i) => !u || (!u.isOwnerAccount && !isAdmin(u))
+            || u.depositAddress !== attempts[i].intent.source)) return null;
+        const consents = match.paid.ownerTestConsent || {};
+        const consented = match.players.map((p, i) => {
+            const consent = consents[p.id];
+            return consent?.signature === attempts[i].signature && consent?.vault === match.paid.vault;
+        });
+        return { attempts, consented };
+    }
+
+    async function consentOwnerTest(actor, matchId, confirmation) {
+        if (!payments || !roomPattern.test(matchId)) throw blocked();
+        if (confirmation !== 'RETURN MY TEST STAKE TO OWNER VAULT') throw externalError(400, 'Confirmation required.');
+        return transaction(async (db, opt) => {
+            const filter = { ...openEscrowMatches(), _id: matchId, 'players.id': actor.id, 'paid.decision': null };
+            const match = await db.matches.findOne(filter, opt);
+            if (!match) throw blocked();
+            const proof = await ownerTestProof(match, opt);
+            const index = match.players.findIndex(p => p.id === actor.id);
+            if (!proof || index === -1) throw conflict('This match does not have two verified owner test stakes.');
+            if (await db.journal.findOne({ _id: `clash:${matchId}` }, { ...opt, projection: { _id: 1 } })) {
+                throw conflict('An existing settlement must be reconciled first.');
+            }
+            const signature = proof.attempts[index].signature;
+            const updated = await db.matches.updateOne(filter, { $set: { [`paid.ownerTestConsent.${actor.id}`]:
+                { signature, vault: match.paid.vault, at: new Date(clock()) } } }, opt);
+            if (updated.matchedCount !== 1) throw conflict('Match status changed. Refresh.');
+            await auditEvent(db, opt, actor.id, 'sol_owner_test_consent', { matchId, signature, vault: match.paid.vault });
+            return { ok: true };
+        });
+    }
+
+    async function recoverEscrowMatch(actor, matchId, action, confirmation) {
         if (!payments || !roomPattern.test(matchId)) throw blocked();
         if (!policy.enabled) throw conflict('Clash processing is disabled; no funds have moved.');
-        if (!['approve_verified', 'recheck'].includes(action)) throw externalError(400, 'Unknown recovery action.');
-        return transaction(async (db, opt) => {
+        if (!['approve_verified', 'recheck', 'owner_test_vault'].includes(action)) throw externalError(400, 'Unknown recovery action.');
+        if (action === 'owner_test_vault' && confirmation !== 'RETURN OWNER TEST STAKES') throw externalError(400, 'Confirmation required.');
+        return transaction(async (db, opt, settings) => {
             const filter = { ...openEscrowMatches(), _id: matchId };
             const match = await db.matches.findOne(filter, opt);
             if (!match) throw blocked();
+            if (action === 'owner_test_vault') {
+                if (!actor.admin) throw blocked();
+                if (settings.escrowWithdrawalId) throw conflict('Wait for the pending escrow withdrawal to reconcile.');
+                const proof = await ownerTestProof(match, opt);
+                if (!proof || !proof.consented.every(Boolean)) throw conflict('Both original owner accounts must confirm this specific transfer.');
+                if (await db.journal.findOne({ _id: `clash:${matchId}` }, { ...opt, projection: { _id: 1 } })) {
+                    throw conflict('A settlement is already recorded. Reconcile it before any action.');
+                }
+                const finalized = await Promise.all(proof.attempts.map(a => payments.reconcileFunding(a, false)));
+                if (finalized.some((a, i) => a.state !== 'confirmed' || a.hold?.reference !== proof.attempts[i].signature)) {
+                    throw conflict('The original deposits could not be re-verified on Solana.');
+                }
+                const updated = await db.matches.updateOne({ ...filter, 'paid.decision': null, 'paid.status': match.paid.status },
+                    { $set: { 'paid.closed': false, 'paid.decision': 'owner_test_vault', 'paid.status': 'processing',
+                        'paid.nextCheck': new Date(clock()), 'paid.ownerTestVault': payments.platformVault } }, opt);
+                if (updated.matchedCount !== 1) throw conflict('Match status changed. Refresh Clash Escrow.');
+                await auditEvent(db, opt, actor.id, 'sol_owner_test_vault_approved',
+                    { matchId, vault: payments.platformVault, signatures: proof.attempts.map(a => a.signature) });
+                return { ok: true, recovery: 'owner_test_vault' };
+            }
             const { canRecheck, verifiedDecision } = escrowRecoveryOptions(match);
             if (!canRecheck) throw conflict('This match cannot be safely rechecked from the dashboard.');
             const approval = action === 'approve_verified';
@@ -667,7 +751,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 } }] } } } },
             ]).toArray(),
             db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, 'paid.status': 1, 'paid.funding': 1, 'paid.escrow': 1, 'paid.feePayer': 1, 'paid.vault': 1,
-                'paid.closed': 1, 'paid.decision': 1, 'paid.settlementSignature': 1, result: 1, evidence: 1, fingerprint: 1 } })
+                'paid.closed': 1, 'paid.decision': 1, 'paid.settlementSignature': 1, 'paid.ownerTestConsent': 1, result: 1, evidence: 1, fingerprint: 1 } })
                 .sort({ updatedAt: -1 }).limit(12).toArray(),
             db.journal.find({ kind: 'owner_withdrawal', escrow: payments.escrowAddress },
                 { projection: { createdAt: 1, finishedAt: 1, status: 1, actorId: 1, amount: 1, fee: 1, signature: 1 } }).sort({ createdAt: -1 }).limit(8).toArray(),
@@ -679,11 +763,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             liability = await withdrawalLiability(db);
             if (liability !== null) quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
         }
+        const ownerProofs = await Promise.all(matches.map(match => ownerTestProof(match)));
         return { openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
             reservedMatchLamports: liability, retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
-            matches: matches.map(match => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
+            matches: matches.map((match, index) => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
                 stakeLamports: match.quote.stakeLamports,
                 ...escrowRecoveryOptions(match),
+                ...(ownerProofs[index] && { ownerTest: { confirmations: ownerProofs[index].consented.filter(Boolean).length } }),
                 players: match.players.map(({ id, name }) => ({ id, name, funding: match.paid.funding?.[id]?.state || 'unfunded' })) })),
             withdrawals,
         };
@@ -788,13 +874,21 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 { returnDocument: 'after', writeConcern: { w: 'majority' } });
             if (!current) return;
         }
+        const ownerTest = current.paid.decision === 'owner_test_vault';
+        if (ownerTest && (holds.length !== 2 || current.paid.ownerTestVault !== payments.platformVault
+            || current.players.some(p => {
+                const consent = current.paid.ownerTestConsent?.[p.id];
+                const attempt = current.paid.funding[p.id];
+                return !consent || consent.vault !== payments.platformVault || consent.signature !== attempt?.signature
+                    || attempt?.state !== 'confirmed' || attempt.hold?.reference !== attempt.signature;
+            }))) return;
         const payingWinner = current.state === 'completed' && current.paid.decision === 'payout' && current.result.winnerId !== null;
         const state = payingWinner ? 'completed' : holds.length === 1 ? 'unfunded_refund' : 'cancelled';
         const worker = payments.disbursement(db.journal, current.paid.feePayer);
         const record = await worker.prepare({ matchId: current._id, playerIds: current.players.map(p => p.id),
             quote: current.quote, holds, state, result: payingWinner ? { ...current.result, verifiedByBothLogs: true } : null,
             reserveRefundFee: fee => reserveEscrowRefundFee(current._id, current.paid.escrow, fee),
-            payoutWallets: new Map(attempts.map(a => [a.intent.playerId, a.intent.source])), platformVault: current.paid.vault });
+            payoutWallets: new Map(attempts.map(a => [a.intent.playerId, ownerTest ? current.paid.ownerTestVault : a.intent.source])), platformVault: current.paid.vault });
         if (record.status === 'refund_fee_buffer_required') {
             await db.matches.updateOne(filter, { $set: { 'paid.status': 'refund_fee_buffer_required' } });
         }
@@ -806,7 +900,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
         if (update.status !== 'settled') return;
         await db.matches.updateOne(filter, { $set: {
-            'paid.closed': true, 'paid.status': payingWinner ? 'settled' : 'refunded',
+            'paid.closed': true, 'paid.status': ownerTest ? 'returned_to_owner_vault' : payingWinner ? 'settled' : 'refunded',
             ...(payingWinner && { 'result.settlement': { status: 'settled', recipientId: current.result.winnerId,
                 amountLamports: record.transfers.find(transfer => transfer.kind === 'winner').amountLamports,
                 networkFeeLamports: record.networkFeeLamports || 0, signature: update.signature } }),
@@ -930,7 +1024,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const safeMatches = matches.map(match => !match.paid ? match : { ...match, paid: publicMatch(match).paid });
             return { matches: safeMatches, queued, links, audit, paused: settings.paused, provider: provider.health(), realStakes: !!payments?.admissionEnabled, realStakesRequested: policy.realStakesRequested };
         }, { admin: true, limit: 20 });
-        route('post', '/admin/matches/:matchId/recover', (req, actor) => recoverEscrowMatch(actor, req.params.matchId, req.body?.action), { admin: true, limit: 5 });
+        route('post', '/matches/:matchId/owner-test-consent', (req, actor) => consentOwnerTest(actor, req.params.matchId, req.body?.confirmation), { limit: 5 });
+        route('post', '/admin/matches/:matchId/recover', (req, actor) => recoverEscrowMatch(actor, req.params.matchId, req.body?.action, req.body?.confirmation), { admin: true, limit: 5 });
         route('post', '/admin/matches/:matchId/settlement', (req, actor) => reviewPaidMatch(actor, req.params.matchId, req.body?.decision, req.body?.note), { admin: true, limit: 6 });
         route('post', '/admin/pause', (req, actor) => transaction(async (db, opt) => {
             if (typeof req.body?.paused !== 'boolean') throw externalError(400, 'Invalid pause setting.');
@@ -949,5 +1044,5 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }, { admin: true, limit: 6 });
     }
 
-    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount, escrowOverview, withdrawEscrow, reviewPaidMatch, recoverEscrowMatch };
+    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount, escrowOverview, withdrawEscrow, reviewPaidMatch, recoverEscrowMatch, consentOwnerTest };
 }
