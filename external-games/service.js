@@ -536,12 +536,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     }
 
     async function reserveEscrowRefundFee(matchId, escrow, fee) {
-        return transaction(async (db, opt) => {
+        return transaction(async (db, opt, settings) => {
             const open = await db.matches.find({ entry: 'sol', 'paid.escrow': escrow, 'paid.closed': false },
                 { ...opt, projection: { quote: 1, 'paid.funding': 1, 'paid.refundFeeReserved': 1 } }).toArray();
             const current = open.find(row => row._id === matchId);
             if (!current) return false;
             if ((current.paid.refundFeeReserved || 0) >= fee) return true;
+            if (settings.escrowWithdrawalId) return false;
             // Count pending debits too: their SOL may already be visible on-chain.
             // No new signed debits can be recorded while this transaction holds the control lock.
             const obligations = open.reduce((sum, row) => sum + Object.values(row.paid.funding)
@@ -553,10 +554,52 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         });
     }
 
-    // Fail closed on any open match, including one with an unresolved debit or
-    // payout. An owner transfer is never a way to resolve player liabilities.
     const escrowMatches = () => ({ entry: 'sol', 'paid.escrow': payments.escrowAddress });
     const openEscrowMatches = () => ({ ...escrowMatches(), 'paid.closed': { $ne: true } });
+
+    // Only completed matches without pending debits or an in-flight settlement
+    // are eligible for a surplus quote. Their full confirmed principal remains
+    // reserved whether the eventual decision is a payout or a refund.
+    function escrowLiability(matches) {
+        let total = 0;
+        for (const match of matches) {
+            const { paid, players, quote } = match;
+            const stake = quote?.stakeLamports;
+            const fee = paid?.refundFeeReserved ?? 0;
+            if (!paid || !sameCustody(match) || match.state !== 'completed' || paid.status !== 'awaiting_review'
+                || paid.decision != null || paid.settlementSignature || !Array.isArray(players) || players.length !== 2
+                || new Set(players.map(player => player.id)).size !== 2 || !Number.isSafeInteger(stake) || stake <= 0
+                || !Number.isSafeInteger(fee) || fee < 0 || !paid.funding || Array.isArray(paid.funding)
+                || typeof paid.funding !== 'object') return null;
+            const references = new Set();
+            for (const [id, attempt] of Object.entries(paid.funding)) {
+                if (!players.some(player => player.id === id) || !attempt) return null;
+                if (attempt.state === 'failed' && !attempt.hold) continue;
+                const hold = attempt.hold;
+                if (attempt.state !== 'confirmed' || !hold || hold.state !== 'confirmed' || hold.matchId !== match._id
+                    || hold.playerId !== id || hold.amountLamports !== stake || typeof hold.reference !== 'string'
+                    || !hold.reference || references.has(hold.reference)) return null;
+                references.add(hold.reference);
+                total += stake;
+            }
+            total += fee;
+            if (!Number.isSafeInteger(total)) return null;
+        }
+        return total;
+    }
+
+    async function withdrawalLiability(db, opt = {}) {
+        // Bound the snapshot; unexpectedly large queues remain locked.
+        const rows = await db.matches.find(openEscrowMatches(), { ...opt,
+            projection: { players: 1, state: 1, quote: 1, paid: 1 } }).limit(101).toArray();
+        if (rows.length > 100) return null;
+        const liability = escrowLiability(rows);
+        if (liability === null || !rows.length) return liability;
+        const settlement = await db.journal.findOne({ _id: { $in: rows.map(row => `clash:${row._id}`) } },
+            { ...opt, projection: { _id: 1 } });
+        return settlement ? null : liability;
+    }
+
     async function escrowOverview() {
         if (!payments) return null;
         const db = await prepare();
@@ -575,11 +618,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         ]);
         const openCount = totals?.count || 0;
         let quote = null;
-        if (!openCount && !settings?.escrowWithdrawalId) {
-            quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
+        let liability = null;
+        if (!settings?.escrowWithdrawalId) {
+            liability = await withdrawalLiability(db);
+            if (liability !== null) quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
         }
-        return { openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote?.amount ?? null,
-            retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
+        return { openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
+            reservedMatchLamports: liability, retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
             matches: matches.map(match => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
                 stakeLamports: match.quote.stakeLamports,
                 players: match.players.map(({ id, name }) => ({ id, name, funding: match.paid.funding?.[id]?.state || 'unfunded' })) })),
@@ -593,11 +638,10 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const id = randomUUID();
         return transaction(async (db, opt, settings) => {
             if (settings.escrowWithdrawalId) throw conflict('An escrow withdrawal is already being reconciled.');
-            if (await db.matches.findOne(openEscrowMatches(), { ...opt, projection: { _id: 1 } })) {
-                throw conflict('One or more SOL matches still hold or may claim funds in escrow.');
-            }
+            const liability = await withdrawalLiability(db, opt);
+            if (liability === null) throw conflict('Uncertain SOL match obligations prevent a safe surplus quote.');
             const quote = await payments.quoteWithdrawal(id);
-            if (quote.amount < amount) throw conflict('Available SOL changed. Refresh the quote.');
+            if (quote.amount - liability < amount) throw conflict('Available SOL changed. Refresh the quote.');
             const transfer = payments.signWithdrawal(quote, amount);
             await db.journal.insertOne({ _id: id, kind: 'owner_withdrawal', escrow: payments.escrowAddress,
                 destination: payments.platformVault, actorId: actor.id, createdAt: new Date(clock()), status: 'pending', ...transfer }, opt);
@@ -657,25 +701,35 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             }
         }
         let current = await db.matches.findOne(filter, { readConcern: { level: 'majority' } });
-        if (!current || LIVE.includes(current.state)) return;
-        if (current.state === 'completed' && !current.paid.decision) {
-            // Recover verified matches left in the legacy manual-review queue.
-            const decision = current.paid.status === 'awaiting_review' && automaticPaidDecision(current);
-            if (!decision) return;
-            current = await db.matches.findOneAndUpdate({ ...filter, 'paid.status': 'awaiting_review', 'paid.decision': null },
-                { $set: { 'paid.decision': decision, 'paid.status': 'processing' } },
-                { returnDocument: 'after', writeConcern: { w: 'majority' } });
-            if (!current) return;
-        }
+        if (!current || LIVE.includes(current.state) || !current.paid.funding || Array.isArray(current.paid.funding)
+            || typeof current.paid.funding !== 'object') return;
         const attempts = Object.values(current.paid.funding);
         if (attempts.some(a => a.state === 'pending' || a.state === 'review')) {
             if (attempts.some(a => a.state === 'review')) await db.matches.updateOne(filter, { $set: { 'paid.status': 'funding_review' } });
             return;
         }
+        if (attempts.some(a => !['confirmed', 'failed'].includes(a.state) || (a.state === 'failed' && a.hold))) return;
         const holds = attempts.filter(a => a.state === 'confirmed').map(a => a.hold);
-        if (!holds.length) {
+        if (!holds.length && ['completed', 'cancelled', 'expired', 'disputed'].includes(current.state)) {
+            if (current.paid.settlementSignature || await db.journal.findOne({ _id: `clash:${current._id}` },
+                { projection: { _id: 1 }, readConcern: { level: 'majority' } })) return;
             await db.matches.updateOne(filter, { $set: { 'paid.closed': true, 'paid.status': 'no_funds' } }, { writeConcern: { w: 'majority' } });
             return;
+        }
+        if (!holds.length || holds.some(hold => !hold)) return;
+        if (current.state === 'completed' && !current.paid.decision) {
+            // Recover verified matches left in the legacy manual-review queue.
+            const decision = ['awaiting_review', 'funding_review'].includes(current.paid.status) && automaticPaidDecision(current);
+            if (!decision) {
+                if (current.paid.status === 'funding_review') await db.matches.updateOne(
+                    { ...filter, 'paid.status': 'funding_review', 'paid.decision': null },
+                    { $set: { 'paid.status': 'awaiting_review' } }, { writeConcern: { w: 'majority' } });
+                return;
+            }
+            current = await db.matches.findOneAndUpdate({ ...filter, 'paid.status': current.paid.status, 'paid.decision': null },
+                { $set: { 'paid.decision': decision, 'paid.status': 'processing' } },
+                { returnDocument: 'after', writeConcern: { w: 'majority' } });
+            if (!current) return;
         }
         const payingWinner = current.state === 'completed' && current.paid.decision === 'payout' && current.result.winnerId !== null;
         const state = payingWinner ? 'completed' : holds.length === 1 ? 'unfunded_refund' : 'cancelled';
