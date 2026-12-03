@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createClashRoyaleAdapter, externalError, normalizeTag, parseBattleRule } from './clash-royale.js';
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
+import { planClashSettlement } from './sol-settlement-plan.js';
 
 const MIN = 60_000;
 const ROOM_SETUP_MS = 20 * MIN;
@@ -521,7 +522,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
         return transaction(async (db, opt) => {
             const match = await db.matches.findOne({ _id: matchId, entry: 'sol' }, opt);
-            if (!match || !sameCustody(match)) throw blocked();
+            if (!match || !sameCustody(match) || match.paid.closed === true) throw blocked();
             if (match.players.some(p => p.id === actor.id)) throw conflict('A participant cannot review their own SOL match.');
             const automatic = automaticPaidDecision(match);
             if (match.state !== 'completed' || match.paid.status !== 'awaiting_review' || match.paid.decision
@@ -532,6 +533,60 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             await db.matches.updateOne({ _id: matchId }, { $set: { 'paid.decision': decision, 'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
             await auditEvent(db, opt, actor.id, 'sol_result_review', { matchId, decision, note: note.trim() });
             return { ok: true };
+        });
+    }
+
+    function escrowRecoveryOptions(match) {
+        const paid = match.paid;
+        const terminal = ['completed', 'cancelled', 'expired', 'disputed'].includes(match.state);
+        if (!policy.enabled || !paid || !terminal || paid.closed === true || !sameCustody(match)
+            || paid.settlementSignature || !paid.funding || Array.isArray(paid.funding) || typeof paid.funding !== 'object') {
+            return { canRecheck: false, verifiedDecision: null };
+        }
+        const review = match.state === 'completed' && ['awaiting_review', 'funding_review'].includes(paid.status) && paid.decision == null;
+        let verifiedDecision = null;
+        if (review && match.players?.length === 2 && match.players.every(p => typeof p?.tag === 'string')) {
+            const decision = automaticPaidDecision(match);
+            if (decision) {
+                try {
+                    const plan = planClashSettlement({ matchId: match._id, playerIds: match.players.map(p => p.id),
+                        quote: match.quote, holds: Object.values(paid.funding).map(a => a?.hold),
+                        state: decision === 'payout' ? 'completed' : 'cancelled',
+                        result: { ...match.result, verifiedByBothLogs: true } });
+                    if (plan.status === 'planned' && plan.transfers.length) verifiedDecision = decision;
+                } catch { /* Invalid legacy custody remains locked. */ }
+            }
+        }
+        return { canRecheck: true, verifiedDecision };
+    }
+
+    async function recoverEscrowMatch(actor, matchId, action) {
+        if (!payments || !roomPattern.test(matchId)) throw blocked();
+        if (!policy.enabled) throw conflict('Clash processing is disabled; no funds have moved.');
+        if (!['approve_verified', 'recheck'].includes(action)) throw externalError(400, 'Unknown recovery action.');
+        return transaction(async (db, opt) => {
+            const filter = { ...openEscrowMatches(), _id: matchId };
+            const match = await db.matches.findOne(filter, opt);
+            if (!match) throw blocked();
+            const { canRecheck, verifiedDecision } = escrowRecoveryOptions(match);
+            if (!canRecheck) throw conflict('This match cannot be safely rechecked from the dashboard.');
+            const approval = action === 'approve_verified';
+            if (approval && !verifiedDecision) throw conflict('Clash logs and funding must verify the result before approval.');
+            if (approval && await db.journal.findOne({ _id: `clash:${matchId}` }, { ...opt, projection: { _id: 1 } })) {
+                throw conflict('A settlement is already recorded. Recheck it instead of approving it again.');
+            }
+            // The worker is the only sender. Rechecking never changes a decision,
+            // a funding state or a signed transfer, or chooses a new recipient.
+            const matchFilter = { ...filter, 'paid.status': match.paid.status,
+                ...(approval && { 'paid.decision': null }) };
+            const updated = await db.matches.updateOne(matchFilter, { $set: {
+                'paid.closed': false, 'paid.nextCheck': new Date(clock()),
+                ...(approval && { 'paid.decision': verifiedDecision, 'paid.status': 'processing' }),
+            } }, opt);
+            if (updated.matchedCount !== 1) throw conflict('Match status changed. Refresh Clash Escrow.');
+            await auditEvent(db, opt, actor.id, approval ? 'sol_verified_admin_approval' : 'sol_admin_recheck',
+                { matchId, ...(approval && { decision: verifiedDecision }) });
+            return { ok: true, recovery: approval ? verifiedDecision : 'recheck' };
         });
     }
 
@@ -611,7 +666,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                     $filter: { input: '$attempts', cond: { $eq: ['$$this.v.state', 'confirmed'] } },
                 } }] } } } },
             ]).toArray(),
-            db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, 'paid.status': 1, 'paid.funding': 1 } })
+            db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, 'paid.status': 1, 'paid.funding': 1, 'paid.escrow': 1, 'paid.feePayer': 1, 'paid.vault': 1,
+                'paid.closed': 1, 'paid.decision': 1, 'paid.settlementSignature': 1, result: 1, evidence: 1, fingerprint: 1 } })
                 .sort({ updatedAt: -1 }).limit(12).toArray(),
             db.journal.find({ kind: 'owner_withdrawal', escrow: payments.escrowAddress },
                 { projection: { createdAt: 1, finishedAt: 1, status: 1, actorId: 1, amount: 1, fee: 1, signature: 1 } }).sort({ createdAt: -1 }).limit(8).toArray(),
@@ -627,6 +683,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             reservedMatchLamports: liability, retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
             matches: matches.map(match => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
                 stakeLamports: match.quote.stakeLamports,
+                ...escrowRecoveryOptions(match),
                 players: match.players.map(({ id, name }) => ({ id, name, funding: match.paid.funding?.[id]?.state || 'unfunded' })) })),
             withdrawals,
         };
@@ -873,6 +930,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const safeMatches = matches.map(match => !match.paid ? match : { ...match, paid: publicMatch(match).paid });
             return { matches: safeMatches, queued, links, audit, paused: settings.paused, provider: provider.health(), realStakes: !!payments?.admissionEnabled, realStakesRequested: policy.realStakesRequested };
         }, { admin: true, limit: 20 });
+        route('post', '/admin/matches/:matchId/recover', (req, actor) => recoverEscrowMatch(actor, req.params.matchId, req.body?.action), { admin: true, limit: 5 });
         route('post', '/admin/matches/:matchId/settlement', (req, actor) => reviewPaidMatch(actor, req.params.matchId, req.body?.decision, req.body?.note), { admin: true, limit: 6 });
         route('post', '/admin/pause', (req, actor) => transaction(async (db, opt) => {
             if (typeof req.body?.paused !== 'boolean') throw externalError(400, 'Invalid pause setting.');
@@ -891,5 +949,5 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }, { admin: true, limit: 6 });
     }
 
-    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount, escrowOverview, withdrawEscrow, reviewPaidMatch };
+    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount, escrowOverview, withdrawEscrow, reviewPaidMatch, recoverEscrowMatch };
 }
