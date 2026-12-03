@@ -27,6 +27,21 @@ function clashMode(value = TRIPLE_DRAFT) {
     return value;
 }
 
+function automaticPaidDecision(match) {
+    const { players, evidence, result, paid, fingerprint } = match;
+    if (match.state !== 'completed' || players?.length !== 2 || !result?.verifiedAt || !fingerprint || evidence?.length !== 1) return null;
+    const [battle] = evidence;
+    if (battle.fingerprint !== fingerprint || battle.sources !== 3 || battle.conflict || battle.score?.length !== 2
+        || !battle.score.every(score => Number.isInteger(score) && score >= 0)) return null;
+    const ordered = [...players].sort((a, b) => a.tag.localeCompare(b.tag));
+    if (!ordered.every((player, index) => paid?.funding?.[player.id]?.state === 'confirmed'
+        && result.scores?.[player.id] === battle.score[index])) return null;
+    const [first, second] = battle.score;
+    const winner = first === second ? null : ordered[first > second ? 0 : 1];
+    if (result.winnerId !== (winner?.id ?? null) || battle.winnerTag !== (winner?.tag ?? null)) return null;
+    return winner ? 'payout' : 'refund';
+}
+
 export function getExternalPolicy(env = process.env) {
     const testers = new Set(String(env.EXTERNAL_GAMES_TESTER_IDS || '').split(',').map(x => x.trim().toLowerCase()).filter(x => idPattern.test(x)));
     const adminOnly = env.EXTERNAL_GAMES_ADMIN_ONLY == null || bool(env.EXTERNAL_GAMES_ADMIN_ONLY);
@@ -174,7 +189,11 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
 
     async function finish(db, opt, match, state, reason, extra = {}) {
         const next = { ...nextMatchState(match, state, clock(), reason), ...extra, lease: null, nextCheck: null };
-        if (next.paid) next.paid = { ...next.paid, status: state === 'completed' ? 'awaiting_review' : 'refund_pending', nextCheck: new Date(clock()) };
+        if (next.paid) {
+            const decision = automaticPaidDecision(next);
+            next.paid = { ...next.paid, ...(decision && { decision }),
+                status: decision ? 'processing' : state === 'completed' ? 'awaiting_review' : 'refund_pending', nextCheck: new Date(clock()) };
+        }
         delete next.friendInvites;
         delete next.chat;
         delete next.abortVotes;
@@ -501,9 +520,10 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const match = await db.matches.findOne({ _id: matchId, entry: 'sol' }, opt);
             if (!match || !sameCustody(match)) throw blocked();
             if (match.players.some(p => p.id === actor.id)) throw conflict('A participant cannot review their own SOL match.');
-            if (match.state !== 'completed' || match.paid.status !== 'awaiting_review' || !match.result?.verifiedAt
-                || !match.evidence?.some(row => row.fingerprint === match.fingerprint && row.sources === 3)
-                || match.paid.decision) throw conflict('This SOL match is not awaiting a verified result review.');
+            if (match.state !== 'completed' || match.paid.status !== 'awaiting_review' || match.paid.decision
+                || (decision === 'payout' && automaticPaidDecision(match) !== 'payout')) {
+                throw conflict('This SOL match is not eligible for that review decision.');
+            }
             await db.matches.updateOne({ _id: matchId }, { $set: { 'paid.decision': decision, 'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
             await auditEvent(db, opt, actor.id, 'sol_result_review', { matchId, decision, note: note.trim() });
             return { ok: true };
@@ -562,8 +582,17 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                     { $set: { [`paid.funding.${id}.state`]: next.state, ...(next.hold && { [`paid.funding.${id}.hold`]: next.hold }) } }, { writeConcern: { w: 'majority' } });
             }
         }
-        const current = await db.matches.findOne(filter, { readConcern: { level: 'majority' } });
-        if (!current || LIVE.includes(current.state) || (current.state === 'completed' && !current.paid.decision)) return;
+        let current = await db.matches.findOne(filter, { readConcern: { level: 'majority' } });
+        if (!current || LIVE.includes(current.state)) return;
+        if (current.state === 'completed' && !current.paid.decision) {
+            // Recover verified matches left in the legacy manual-review queue.
+            const decision = current.paid.status === 'awaiting_review' && automaticPaidDecision(current);
+            if (!decision) return;
+            current = await db.matches.findOneAndUpdate({ ...filter, 'paid.status': 'awaiting_review', 'paid.decision': null },
+                { $set: { 'paid.decision': decision, 'paid.status': 'processing' } },
+                { returnDocument: 'after', writeConcern: { w: 'majority' } });
+            if (!current) return;
+        }
         const attempts = Object.values(current.paid.funding);
         if (attempts.some(a => a.state === 'pending' || a.state === 'review')) {
             if (attempts.some(a => a.state === 'review')) await db.matches.updateOne(filter, { $set: { 'paid.status': 'funding_review' } });

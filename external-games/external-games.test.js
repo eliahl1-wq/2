@@ -289,7 +289,7 @@ test('public Free Demo uses public tags without tokens or permanent tag claims a
     assert.equal(queued.get(C).stakeLamports, 20_000_000, 'ordinary public account can queue without a second approval or token');
 });
 
-test('paid rooms require two explicit confirmed stakes and an independent admin before disbursement', async () => {
+test('paid rooms require two confirmed stakes and automatically settle only a verified result', async () => {
     let now = dates.start;
     const id = '00000000-0000-4000-8000-000000000001';
     const quote = quoteClashStake(10_000_000, 800);
@@ -306,6 +306,11 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
         aggregate: () => ({ toArray: async () => [] }),
         findOne: async filter => filter['players.id'] && !match.players.some(p => p.id === filter['players.id']) ? null : structuredClone(match),
         findOneAndUpdate: async (filter, update) => {
+            if (filter['paid.status'] === 'awaiting_review') {
+                if (match.paid.closed || match.paid.status !== 'awaiting_review' || match.paid.decision != null) return null;
+                await matches.updateOne(filter, update);
+                return structuredClone(match);
+            }
             if (filter.entry !== 'sol' || match.paid.closed || +match.paid.nextCheck > +filter['paid.nextCheck'].$lte) return null;
             await matches.updateOne(filter, update);
             return structuredClone(match);
@@ -356,13 +361,22 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
         assert.equal(match.paid.funding[B].state, 'confirmed');
         assert.equal(match.paid.funding[C].state, 'confirmed');
         assert.equal((await call(A, review, 'POST', { decision: 'payout', note: 'Not completed yet.' })).status, 409);
-        Object.assign(match, { state: 'completed', fingerprint: 'verified', evidence: [{ sources: 3, fingerprint: 'verified' }], result: { winnerId: B, verifiedAt: new Date(now) } });
+        const evidence = { sources: 3, fingerprint: 'verified', score: [2, 1], winnerTag: b };
+        Object.assign(match, { state: 'completed', fingerprint: 'verified', evidence: [{ ...evidence, sources: 1 }],
+            result: { winnerId: B, scores: { [B]: 2, [C]: 1 }, verifiedAt: new Date(now) } });
         match.paid.status = 'awaiting_review';
         now += 20_001;
         await service.tick();
-        assert.equal(planned, null);
+        assert.equal(planned, null, 'one official log cannot move funds');
         assert.equal((await call(B, review, 'POST', { decision: 'payout', note: 'Attempt to self review.' })).status, 404);
-        assert.equal((await call(A, review, 'POST', { decision: 'payout', note: 'Verified both records.' })).status, 200);
+        assert.equal((await call(A, review, 'POST', { decision: 'payout', note: 'Only one official record.' })).status, 409);
+
+        match.evidence = [evidence, { ...evidence, fingerprint: 'rematch' }];
+        now += 20_001;
+        await service.tick();
+        assert.equal(planned, null, 'an ambiguous rematch cannot move funds to a winner');
+        match.evidence = [evidence];
+        now += 20_001;
         await service.tick();
         assert.equal(planned.result.winnerId, B);
         assert.equal(match.result.settlement.amountLamports, 18_395_000);
