@@ -54,6 +54,18 @@ The payout and platform fee are journaled and sent atomically in one transaction
 
 **Admin → Wallets → Clash Escrow** lists unresolved matches, confirmed stakes and on-chain activity. Verified results do not need approval. The Refund action for a match still awaiting review returns funds to the original players, never the owner. A withdrawal sends only available surplus to the configured Owner Vault, after all paid matches using that escrow are closed. It keeps rent, a 0.002 SOL refund buffer, and accounts for the current network fee. Paid matchmaking and withdrawal preparation share a database lock; new paid matches wait while the signed withdrawal is reconciled. Deploy to all backend replicas before using withdrawals. If the status is `expired_unconfirmed`, consult the Solana signature rather than assuming it succeeded or failed.
 
+## Resetting confirmed test-only history
+
+Do not reset or rotate the escrow wallet while a match still holds funds. For a test match with no verified winner and confidently reconciled deposits, use **Admin → Wallets → Clash Escrow → Refund original stakes** where permitted. Wait for on-chain finality and verify the match is no longer open. An already-finalized settlement should be rechecked, not paid a second time; do not bypass the admin recovery checks.
+
+Only use the following maintenance command after the owner has confirmed that **every** currently unarchived Clash Royale match was a test. With the updated service deployed and Clash matchmaking paused, run from a trusted runtime that already has the intended database configured:
+
+1. Run `node scripts/reset-clash-test-history.mjs` to see counts and blockers. It does not write to the database.
+2. If the review shows no blockers and covers exactly the expected test data, run `node scripts/reset-clash-test-history.mjs --apply REVIEW_TOKEN` with that review's token. A changed match set, unclosed paid match, pending withdrawal, or live match blocks the batch.
+3. Verify that both Clash modes have empty match histories and reset statistics, then resume matchmaking if appropriate.
+
+This archives the matches from the game and admin lists while retaining audit records, settlement records and anti-replay fingerprints. No wallet address, balance, key, or other game is changed.
+
 ## Tests and changed areas
 
 - Backend: `external-games/clash-royale.js`, `external-games/service.js`, `external-games/external-games.test.js`, `server.js`, `.env.example`.

@@ -228,7 +228,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
         const date = new Date(now), deadline = new Date(now + ROOM_SETUP_MS), matchId = randomUUID();
         const recentPairCount = await db.matches.countDocuments({ 'players.id': { $all: players.map(p => p.id) },
-            state: 'completed', createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
+            state: 'completed', testArchivedAt: { $exists: false }, createdAt: { $gte: new Date(now - 24 * 60 * MIN) } }, opt);
         const quote = quotes.get(picked[0].stakeUsd);
         const paid = quote ? { status: 'funding', closed: false, funding: {}, nextCheck: date, autoFund: true,
             escrow: payments.escrowAddress, feePayer: payments.feePayerAddress, vault: payments.platformVault } : null;
@@ -242,7 +242,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     async function snapshot(actor, roomId, mode = TRIPLE_DRAFT) {
         if (roomId != null && (typeof roomId !== 'string' || !roomPattern.test(roomId))) throw blocked();
         const db = await prepare();
-        const participant = { 'players.id': actor.id };
+        const participant = { 'players.id': actor.id, testArchivedAt: { $exists: false } };
         const modeParticipant = { ...participant, mode: mode === TRIPLE_DRAFT ? { $in: [TRIPLE_DRAFT, null] } : mode, practice: { $ne: true } };
         const [link, seat, history, settings, stats, requestedRoom] = await Promise.all([
             readLink(db, actor.id), db.seats.findOne({ _id: actor.id }),
@@ -1102,7 +1102,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const state = [...LIVE, 'completed', 'disputed', 'cancelled', 'expired'].includes(req.query.state) ? req.query.state : null;
             const userId = idPattern.test(String(req.query.userId || '')) ? String(req.query.userId).toLowerCase() : null;
             const [matches, queued, links, audit, settings] = await Promise.all([
-                db.matches.find({ ...(state ? { state } : {}), ...(userId ? { 'players.id': userId } : {}),
+                db.matches.find({ testArchivedAt: { $exists: false }, ...(state ? { state } : {}), ...(userId ? { 'players.id': userId } : {}),
                     ...(req.query.paid === 'open' && { entry: 'sol', 'paid.closed': false }) }, { projection: { friendInvites: 0, chat: 0 } }).sort({ createdAt: -1 }).limit(40).toArray(),
                 db.seats.find({ state: 'queued', ...(userId ? { _id: userId } : {}) }).sort({ joinedAt: 1 }).limit(40).toArray(),
                 db.links.find(userId ? { _id: userId } : {}).sort({ createdAt: -1 }).limit(40).toArray(),
