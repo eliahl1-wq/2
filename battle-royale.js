@@ -6,6 +6,7 @@
 import jwt from 'jsonwebtoken';
 import { emitGameSnapshot, getAgarSnapshotSchedule, isGameTransportReady, serializeAgarPlayer } from './game-network.js';
 import { rebuildAgarSpatialTree } from './agar-spatial.js';
+import { emitGameKill } from './game-social.js';
 import { decryptWalletSecret } from './wallet-crypto.js';
 import { prepareSurvivBRMap, clonePreparedSurvivBRMap } from './surviv-br-map-cache.js';
 import { SURVIV_BR, initializeSurvivBRRoom, createSurvivBRPlayer, createSurvivBRZonePlan, getSurvivBRZone, survivBRMeta } from './surviv-battle-royale.js';
@@ -1002,14 +1003,17 @@ function processBRAgarMatch(room, io, deps) {
                 } else if (item.type === 'player' && item.socketId !== player.id) {
                     const other = userMap.get(item.socketId);
                     const otherCell = item.cell;
-                    if (!other) continue;
+                    if (!other?.cells.some(cell => cell.id === otherCell.id) || !room.players.includes(other)) continue;
                     const d = Math.hypot(cell.x - otherCell.x, cell.y - otherCell.y);
                     if (cellBalance(cell) > cellBalance(otherCell) * 1.05 && d < (r + otherCell.radius) * 0.1) {
                         cell.balance = cellBalance(cell) + cellBalance(otherCell);
                         cell.radius = calculateCellRadius(cell.balance, playerTotalMass(player), player.cells.length, startBal);
                         player.kills = (player.kills || 0) + 1;
                         other.cells = other.cells.filter(cl => cl.id !== otherCell.id);
-                        if (other.cells.length === 0) eliminateBRPlayer(room, other, io, deps, 'killed');
+                        if (other.cells.length === 0) {
+                            emitGameKill(io, room, 'br-agar', player, other);
+                            eliminateBRPlayer(room, other, io, deps, 'killed');
+                        }
                     }
                 }
             }

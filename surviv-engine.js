@@ -7604,11 +7604,14 @@ export function eliminateSurvivPlayer(room, player, io, attacker = null, damageK
         createdAt: Date.now(),
     });
     if (!Array.isArray(room._pendingKillFeed)) room._pendingKillFeed = [];
+    const sentAt = Date.now();
     room._pendingKillFeed.push({
-        id: 'kill:' + player.id + ':' + Date.now() + ':' + randId(),
-        killer: attacker?.username || (attacker?.isBot ? 'Bot' : 'Zone'),
-        victim: player.username || (player.isBot ? 'Bot' : 'Player'),
+        id: 'kill:' + player.id + ':' + sentAt + ':' + randId(),
+        killer: attacker ? (attacker.username?.trim() || (attacker.isBot ? 'Bot' : 'Player')) : 'Zone',
+        environmental: !attacker,
+        victim: player.username?.trim() || (player.isBot ? 'Bot' : 'Player'),
         weapon: damageKind || attacker?.weapon?.type || (attacker ? 'fists' : 'zone'),
+        sentAt,
     });
     dropDeathLoot(room, player);
     const socketId = player.id;

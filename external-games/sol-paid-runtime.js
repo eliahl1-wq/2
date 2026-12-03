@@ -4,11 +4,16 @@ import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, Trans
 import { clashFundingMemo, inspectClashEscrowFunding } from './sol-escrow-funding.js';
 import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
 import { quoteClashStake } from './sol-settlement-plan.js';
+import { quoteEscrowWithdrawal, signEscrowWithdrawal, reconcileEscrowWithdrawal } from './escrow-withdrawal.js';
 
 const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 const DEFAULT_TIERS_USD = [2, 5, 10];
 const decodeKeypair = secret => Keypair.fromSecretKey(bs58.decode(secret || ''));
 const ENTRY_FEE_BUFFER = 10_000;
+
+export function readClashEscrowAddress(env) {
+    try { return decodeKeypair(env.CLASH_ROYALE_ESCROW_SECRET).publicKey.toBase58(); } catch { return null; }
+}
 
 export async function readClashWalletBalances({ env, rpc, solPrice }) {
     // Display escrow independently of whether new paid matches are open.
@@ -113,6 +118,9 @@ export function createClashPaidRuntime({ env, rpc, walletFor, getSolPrice = () =
             const [balance, reserve] = await Promise.all([rpc.getBalance(escrow.publicKey, 'finalized'), rpc.getMinimumBalanceForRentExemption(0)]);
             return balance - reserve;
         },
+        quoteWithdrawal: id => quoteEscrowWithdrawal({ rpc, escrow: escrow.publicKey, vault, id }),
+        signWithdrawal: (quote, amount) => signEscrowWithdrawal(quote, amount, escrow),
+        reconcileWithdrawal: attempt => reconcileEscrowWithdrawal(rpc, attempt),
         disbursement: (journal, payerAddress) => createClashEscrowDisbursement({ rpc, journal, escrow,
             feePayer: payerAddress === escrowAddress ? escrow : legacyFeePayer }),
         platformVault: vault.toBase58(),

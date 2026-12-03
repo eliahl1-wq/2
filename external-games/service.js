@@ -114,6 +114,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 matches.createIndex({ state: 1, nextCheck: 1 }),
                 matches.createIndex({ 'players.id': 1, createdAt: -1 }),
                 ...(payments ? [matches.createIndex({ entry: 1, 'paid.closed': 1, 'paid.nextCheck': 1 }),
+                    matches.createIndex({ 'paid.escrow': 1, 'paid.closed': 1, updatedAt: -1 }),
+                    journal.createIndex({ kind: 1, escrow: 1, createdAt: -1 }),
                     journal.createIndex({ signature: 1 }, { unique: true })] : []),
                 audit.createIndex({ at: -1 }),
                 access.createIndex({ active: 1, changedAt: -1 }),
@@ -211,7 +213,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const queued = await db.seats.find({ mode: modeFilter, state: 'queued', expiresAt: { $gt: new Date(now) } }, opt).sort({ joinedAt: 1 }).limit(100).toArray();
         const busyTags = policy.publicDemo ? new Set((await db.matches.find({ state: { $in: LIVE } }, { ...opt, projection: { 'players.tag': 1 } }).limit(6).toArray())
             .flatMap(match => match.players.map(player => player.tag))) : null;
-        const quotes = new Map((payments?.admissionEnabled ? payments.quoteTiers() : []).filter(quote => quote.stakeLamports).map(quote => [quote.stakeUsd, quote]));
+        const quotes = new Map((payments?.admissionEnabled && !settings.escrowWithdrawalId ? payments.quoteTiers() : []).filter(quote => quote.stakeLamports).map(quote => [quote.stakeUsd, quote]));
         const available = queued.filter(row => (!busyTags || !busyTags.has(row.profile.tag))
             && (row.stakeUsd ? quotes.has(row.stakeUsd) : !row.stakeLamports));
         const picked = choosePair(available, now, policy);
@@ -295,6 +297,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         if (stake && !await payments.hasStakeBalance(actor.id, quote.stakeLamports)) throw externalError(409, 'Not enough available SOL for this stake.');
         await transaction(async (db, opt, settings) => {
             if (settings.paused || !policy.rules[mode] || !provider.health().configured) throw externalError(503, 'Private matchmaking for this mode is not enabled.');
+            if (stake && settings.escrowWithdrawalId) throw conflict('Paid matchmaking will resume when the escrow withdrawal is reconciled.');
             const existing = await db.seats.findOne({ _id: actor.id }, opt);
             if (existing?.state === 'queued' && existing.stakeLamports && !existing.stakeUsd) {
                 await db.seats.deleteOne({ _id: actor.id, state: 'queued' }, opt);
@@ -520,8 +523,10 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             const match = await db.matches.findOne({ _id: matchId, entry: 'sol' }, opt);
             if (!match || !sameCustody(match)) throw blocked();
             if (match.players.some(p => p.id === actor.id)) throw conflict('A participant cannot review their own SOL match.');
+            const automatic = automaticPaidDecision(match);
             if (match.state !== 'completed' || match.paid.status !== 'awaiting_review' || match.paid.decision
-                || (decision === 'payout' && automaticPaidDecision(match) !== 'payout')) {
+                || (decision === 'payout' && automatic !== 'payout')
+                || (decision === 'refund' && automatic === 'payout')) {
                 throw conflict('This SOL match is not eligible for that review decision.');
             }
             await db.matches.updateOne({ _id: matchId }, { $set: { 'paid.decision': decision, 'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
@@ -545,6 +550,75 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (await payments.escrowBalanceAboveRent() < obligations) return false;
             await db.matches.updateOne({ _id: matchId, 'paid.closed': false }, { $set: { 'paid.refundFeeReserved': fee } }, opt);
             return true;
+        });
+    }
+
+    // Fail closed on any open match, including one with an unresolved debit or
+    // payout. An owner transfer is never a way to resolve player liabilities.
+    const escrowMatches = () => ({ entry: 'sol', 'paid.escrow': payments.escrowAddress });
+    const openEscrowMatches = () => ({ ...escrowMatches(), 'paid.closed': { $ne: true } });
+    async function escrowOverview() {
+        if (!payments) return null;
+        const db = await prepare();
+        const [settings, [totals], matches, withdrawals] = await Promise.all([
+            db.control.findOne({ _id: 'control' }), db.matches.aggregate([
+                { $match: openEscrowMatches() },
+                { $project: { stake: '$quote.stakeLamports', attempts: { $objectToArray: { $ifNull: ['$paid.funding', {}] } } } },
+                { $group: { _id: null, count: { $sum: 1 }, held: { $sum: { $multiply: ['$stake', { $size: {
+                    $filter: { input: '$attempts', cond: { $eq: ['$$this.v.state', 'confirmed'] } },
+                } }] } } } },
+            ]).toArray(),
+            db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, 'paid.status': 1, 'paid.funding': 1 } })
+                .sort({ updatedAt: -1 }).limit(12).toArray(),
+            db.journal.find({ kind: 'owner_withdrawal', escrow: payments.escrowAddress },
+                { projection: { createdAt: 1, finishedAt: 1, status: 1, actorId: 1, amount: 1, fee: 1, signature: 1 } }).sort({ createdAt: -1 }).limit(8).toArray(),
+        ]);
+        const openCount = totals?.count || 0;
+        let quote = null;
+        if (!openCount && !settings?.escrowWithdrawalId) {
+            quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
+        }
+        return { openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote?.amount ?? null,
+            retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
+            matches: matches.map(match => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
+                stakeLamports: match.quote.stakeLamports,
+                players: match.players.map(({ id, name }) => ({ id, name, funding: match.paid.funding?.[id]?.state || 'unfunded' })) })),
+            withdrawals,
+        };
+    }
+
+    async function withdrawEscrow(actor, amount) {
+        if (!payments) throw externalError(503, 'Clash Escrow or Owner Vault is not configured.');
+        if (!Number.isSafeInteger(amount) || amount <= 0) throw externalError(400, 'Invalid withdrawal amount.');
+        const id = randomUUID();
+        return transaction(async (db, opt, settings) => {
+            if (settings.escrowWithdrawalId) throw conflict('An escrow withdrawal is already being reconciled.');
+            if (await db.matches.findOne(openEscrowMatches(), { ...opt, projection: { _id: 1 } })) {
+                throw conflict('One or more SOL matches still hold or may claim funds in escrow.');
+            }
+            const quote = await payments.quoteWithdrawal(id);
+            if (quote.amount < amount) throw conflict('Available SOL changed. Refresh the quote.');
+            const transfer = payments.signWithdrawal(quote, amount);
+            await db.journal.insertOne({ _id: id, kind: 'owner_withdrawal', escrow: payments.escrowAddress,
+                destination: payments.platformVault, actorId: actor.id, createdAt: new Date(clock()), status: 'pending', ...transfer }, opt);
+            await db.control.updateOne({ _id: 'control' }, { $set: { escrowWithdrawalId: id } }, opt);
+            return { signature: transfer.signature, status: 'pending' };
+        });
+    }
+
+    async function processEscrowWithdrawal(db) {
+        if (!payments) return;
+        const settings = await db.control.findOne({ _id: 'control' }, { readConcern: { level: 'majority' } });
+        if (!settings?.escrowWithdrawalId) return;
+        const attempt = await db.journal.findOne({ _id: settings.escrowWithdrawalId, kind: 'owner_withdrawal', status: 'pending' },
+            { readConcern: { level: 'majority' } });
+        if (!attempt || attempt.escrow !== payments.escrowAddress || attempt.destination !== payments.platformVault) return;
+        const status = await payments.reconcileWithdrawal(attempt);
+        if (status === 'pending') return;
+        await transaction(async (db, opt, latest) => {
+            if (latest.escrowWithdrawalId !== attempt._id) return;
+            await db.journal.updateOne({ _id: attempt._id }, { $set: { status, finishedAt: new Date(clock()) }, $unset: { wire: '' } }, opt);
+            await db.control.updateOne({ _id: 'control' }, { $unset: { escrowWithdrawalId: '' } }, opt);
         });
     }
 
@@ -631,17 +705,18 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
 
     let busy = false;
     async function tick() {
-        if (!policy.enabled || busy || connection.readyState !== 1) return;
+        if ((!policy.enabled && !payments) || busy || connection.readyState !== 1) return;
         busy = true;
         try {
             const db = await prepare();
-            if (await db.seats.findOne({ state: 'queued' }, { projection: { _id: 1 } })) await transaction(async (db, opt, settings) => {
+            if (policy.enabled && await db.seats.findOne({ state: 'queued' }, { projection: { _id: 1 } })) await transaction(async (db, opt, settings) => {
                 const now = clock();
                 await db.seats.deleteMany({ state: 'queued', expiresAt: { $lte: new Date(now) } }, opt);
                 for (const mode of Object.keys(policy.rules)) await pair(db, opt, settings, now, mode);
             });
-            await processMatch();
-            await processPaid(db);
+            if (policy.enabled) await processMatch();
+            if (policy.enabled) await processPaid(db);
+            await processEscrowWithdrawal(db);
         } finally { busy = false; }
     }
 
@@ -762,5 +837,5 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }, { admin: true, limit: 6 });
     }
 
-    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount };
+    return { policy, hasAccess, identity, registerRoutes, tick, snapshot, enqueue, respond, linkAccount, escrowOverview, withdrawEscrow, reviewPaidMatch };
 }

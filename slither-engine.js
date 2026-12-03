@@ -1,5 +1,6 @@
 import * as util from './utils.js';
 import { slitherDropTint, tintHue } from './slither-drop-colors.js';
+import { emitGameKill } from './game-social.js';
 import { emitGameSnapshot, isGameTransportReady, packSlitherSnake, usesCompactSlitherSnapshots } from './game-network.js';
 import {
     getEconomy,
@@ -2156,6 +2157,7 @@ function eliminateSnake(room, snake, killer, io, User, isHuman, returnToPool = t
 
     if (killer && killer.id !== snake.id) {
         killer.kills = (killer.kills || 0) + 1;
+        emitGameKill(io, room, 'slither', killer, snake);
     }
 
     // slither.io: victim mass drops as pellets; killer does not absorb balance
@@ -3087,6 +3089,7 @@ function dropCompetitiveSnakeAsFood(room, snake) {
 export function eliminateCompetitiveSnake(room, snake, killer, io, User, Transaction) {
     if (killer && killer.id !== snake.id) {
         killer.kills = (killer.kills || 0) + 1;
+        emitGameKill(io, room, 'competitive-slither', killer, snake);
     }
 
     if (snake.removeTimeout) {

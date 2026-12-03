@@ -1,6 +1,7 @@
 import express from 'express';
 import { createExternalGames } from './external-games/service.js';
-import { createClashPaidRuntime, readClashWalletBalances } from './external-games/sol-paid-runtime.js';
+import { createClashPaidRuntime, readClashEscrowAddress, readClashWalletBalances } from './external-games/sol-paid-runtime.js';
+import { describeWalletMovement } from './admin-wallet-activity.js';
 import { queueAdminFood } from './admin-food-pool.js';
 import { resolveSignatureSkin, applyValidatedSlitherSkin } from './signature-skins.js';
 import { applySurvivInputPayload } from './surviv-input.js';
@@ -84,6 +85,7 @@ import {
     pickSlitherSpawn,
     flushSlitherBoostReserve,
 } from './slither-engine.js';
+import { emitGameKill, emitGameSocial } from './game-social.js';
 import {
     ALLOWED_ENTRY_FEES,
     DEFAULT_ENTRY_FEE,
@@ -580,6 +582,7 @@ const UserSchema = new mongoose.Schema({
     securityLastSeenAt: { type: Date, default: null, select: false },
 }, { timestamps: true });
 UserSchema.index({ excludedFromReports: 1, isOwnerAccount: 1, createdAt: -1 });
+UserSchema.index({ depositAddress: 1 }, { sparse: true });
 
 const User = mongoose.model('User', UserSchema);
 const SiteVisitSchema = new mongoose.Schema({
@@ -815,6 +818,7 @@ TransactionSchema.index({ status: 1, 'meta.event': 1, createdAt: 1 });
 TransactionSchema.index({ userId: 1, createdAt: -1 });
 TransactionSchema.index({ type: 1, status: 1, 'meta.event': 1, userId: 1 });
 TransactionSchema.index({ createdAt: -1, userId: 1 });
+TransactionSchema.index({ 'meta.signature': 1 }, { sparse: true });
 
 TransactionSchema.post('save', async function(doc) {
     if (doc.status !== 'confirmed' || doc.excludedFromReports || doc.meta?.simulated) return;
@@ -4035,7 +4039,7 @@ const clashPayments = !DEV_FREE_PLAY ? createClashPaidRuntime({ env: process.env
 } }) : null;
 const externalGames = createExternalGames({ connection: mongoose.connection, User, isAdmin: isAdminUserRecord, payments: clashPayments });
 externalGames.registerRoutes(app, { authenticateToken, rateLimit: sensitiveRateLimit });
-if (externalGames.policy.enabled) {
+if (externalGames.policy.enabled || clashPayments) {
     let lastWorkerWarning = 0;
     setInterval(() => externalGames.tick().catch(() => {
         if (Date.now() - lastWorkerWarning >= 60_000) {
@@ -9536,88 +9540,24 @@ app.get('/api/admin/dashboard/betting-history', authenticateAdmin, async (req, r
 
 app.get('/api/admin/dashboard/wallets', authenticateAdmin, async (req, res) => {
     try {
-        const clashWalletsPromise = readClashWalletBalances({ env: process.env, rpc: connection, solPrice: SOL_PRICE_USD });
-        let mainHouse = null;
-        if (HOUSE_WALLET_ADDRESS) {
-            const lamports = await connection.getBalance(new solanaWeb3.PublicKey(HOUSE_WALLET_ADDRESS));
-            mainHouse = {
-                label: 'Main Arena House',
-                address: HOUSE_WALLET_ADDRESS,
-                balanceSol: lamports / solanaWeb3.LAMPORTS_PER_SOL,
-                balanceUsd: (lamports / solanaWeb3.LAMPORTS_PER_SOL) * SOL_PRICE_USD,
-                sweptOnReset: true,
-            };
-        }
-
-        const brWallets = [];
-        for (const w of listBRHouseWallets()) {
-            const lamports = await connection.getBalance(new solanaWeb3.PublicKey(w.address));
-            brWallets.push({
-                label: `BR ${w.variant} $${w.entryFeeUsd}`,
-                variant: w.variant,
-                entryFeeUsd: w.entryFeeUsd,
-                address: w.address,
-                balanceSol: lamports / solanaWeb3.LAMPORTS_PER_SOL,
-                balanceUsd: (lamports / solanaWeb3.LAMPORTS_PER_SOL) * SOL_PRICE_USD,
-                sweptOnReset: false,
-            });
-        }
-
-        let ownerVault = null;
-        if (OWNER_VAULT_ADDRESS) {
-            const lamports = await connection.getBalance(new solanaWeb3.PublicKey(OWNER_VAULT_ADDRESS));
-            ownerVault = {
-                label: 'Owner Vault',
-                address: OWNER_VAULT_ADDRESS,
-                balanceSol: lamports / solanaWeb3.LAMPORTS_PER_SOL,
-                balanceUsd: (lamports / solanaWeb3.LAMPORTS_PER_SOL) * SOL_PRICE_USD,
-            };
-        }
-
-        let rewardWallet = null;
-        if (REWARD_WALLET_ADDRESS) {
+        async function readWallet(address, label, details = {}) {
+            if (!address) return null;
             try {
-                const lamports = await connection.getBalance(new solanaWeb3.PublicKey(REWARD_WALLET_ADDRESS));
-                rewardWallet = {
-                    label: 'Reward Pool',
-                    address: REWARD_WALLET_ADDRESS,
-                    balanceSol: lamports / solanaWeb3.LAMPORTS_PER_SOL,
-                    balanceUsd: (lamports / solanaWeb3.LAMPORTS_PER_SOL) * SOL_PRICE_USD,
-                    inMemoryBalanceUsd: Number(getCachedPendingRewardUsd().toFixed(2)),
-                };
-            } catch (err) {
-                console.error('Failed to fetch reward wallet balance:', err.message);
-                rewardWallet = {
-                    label: 'Reward Pool',
-                    address: REWARD_WALLET_ADDRESS,
-                    balanceSol: 0,
-                    balanceUsd: 0,
-                    inMemoryBalanceUsd: Number(getCachedPendingRewardUsd().toFixed(2)),
-                    error: err.message,
-                };
+                const balanceSol = await connection.getBalance(new solanaWeb3.PublicKey(address)) / solanaWeb3.LAMPORTS_PER_SOL;
+                return { label, address, balanceSol, balanceUsd: balanceSol * SOL_PRICE_USD, ...details };
+            } catch {
+                return { label, address, balanceSol: null, balanceUsd: null, error: 'Balance unavailable', ...details };
             }
         }
-        let tournamentWallet = null;
-        if (TOURNAMENT_WALLET_ADDRESS) {
-            try {
-                const lamports = await connection.getBalance(new solanaWeb3.PublicKey(TOURNAMENT_WALLET_ADDRESS));
-                tournamentWallet = {
-                    label: 'Tournament Wallet',
-                    address: TOURNAMENT_WALLET_ADDRESS,
-                    balanceSol: lamports / solanaWeb3.LAMPORTS_PER_SOL,
-                    balanceUsd: (lamports / solanaWeb3.LAMPORTS_PER_SOL) * SOL_PRICE_USD,
-                };
-            } catch (err) {
-                console.error('Failed to fetch tournament wallet balance:', err.message);
-                tournamentWallet = {
-                    label: 'Tournament Wallet',
-                    address: TOURNAMENT_WALLET_ADDRESS,
-                    balanceSol: 0,
-                    balanceUsd: 0,
-                    error: err.message,
-                };
-            }
-        }
+        const [mainHouse, brWallets, ownerVault, rewardWallet, tournamentWallet, clashWallets] = await Promise.all([
+            readWallet(HOUSE_WALLET_ADDRESS, 'Main Arena House', { sweptOnReset: true }),
+            Promise.all(listBRHouseWallets().map(w => readWallet(w.address, `BR ${w.variant} $${w.entryFeeUsd}`,
+                { variant: w.variant, entryFeeUsd: w.entryFeeUsd, sweptOnReset: false }))),
+            readWallet(OWNER_VAULT_ADDRESS, 'Owner Vault'),
+            readWallet(REWARD_WALLET_ADDRESS, 'Reward Pool', { inMemoryBalanceUsd: Number(getCachedPendingRewardUsd().toFixed(2)) }),
+            readWallet(TOURNAMENT_WALLET_ADDRESS, 'Tournament Wallet'),
+            readClashWalletBalances({ env: process.env, rpc: connection, solPrice: SOL_PRICE_USD }),
+        ]);
 
         const roomPools = rooms.map(r => ({
             entryFeeUsd: r.entryFeeUsd,
@@ -9633,7 +9573,7 @@ app.get('/api/admin/dashboard/wallets', authenticateAdmin, async (req, res) => {
             ownerVault,
             rewardWallet,
             tournamentWallet,
-            clashWallets: await clashWalletsPromise,
+            clashWallets,
             roomPools,
             solPrice: SOL_PRICE_USD,
             devFreePlay: DEV_FREE_PLAY,
@@ -9641,6 +9581,156 @@ app.get('/api/admin/dashboard/wallets', authenticateAdmin, async (req, res) => {
     } catch (err) {
         console.error('Admin wallets error:', err);
         res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/admin/dashboard/wallet-activity', sensitiveRateLimit({ limit: 45, windowMs: 60_000 }), authenticateAdmin, async (req, res) => {
+    try {
+        const key = req.query.wallet;
+        const brWallet = typeof key === 'string' && key.startsWith('br:')
+            ? listBRHouseWallets().find(wallet => key === `br:${wallet.address}`) : null;
+        const addresses = new Map([
+            ['house', HOUSE_WALLET_ADDRESS], ['clash', readClashEscrowAddress(process.env)], ['reward', REWARD_WALLET_ADDRESS],
+            ['tournament', TOURNAMENT_WALLET_ADDRESS], ['vault', OWNER_VAULT_ADDRESS],
+        ]);
+        if (!addresses.has(key) && !brWallet) return res.status(404).json({ message: 'Wallet not found.' });
+        const address = addresses.get(key) || brWallet?.address;
+        if (!address) return res.json({ configured: false, activity: [], hasMore: false });
+        const before = req.query.before;
+        if (before != null && (typeof before !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(before))) {
+            return res.status(400).json({ message: 'Invalid transaction cursor.' });
+        }
+        const wallet = new solanaWeb3.PublicKey(address);
+        const limit = 10;
+        const signatures = await connection.getSignaturesForAddress(wallet, { limit: limit + 1, ...(before && { before }) }, 'finalized');
+        const page = signatures.slice(0, limit);
+        const ids = page.map(row => row.signature);
+        if (!ids.length) return res.json({ configured: true, activity: [], hasMore: false });
+        const [chain, records] = await Promise.all([
+            connection.getParsedTransactions(ids, { commitment: 'finalized', maxSupportedTransactionVersion: 0 }),
+            Transaction.find({ 'meta.signature': { $in: ids } }).select('userId meta.signature meta.event meta.reason meta.tournamentId').limit(100).lean(),
+        ]);
+        const bySignature = new Map(records.map(row => [row.meta.signature, row]));
+        const users = await User.find({ _id: { $in: records.map(row => row.userId).filter(Boolean) } }).select('username').lean();
+        const names = new Map(users.map(user => [String(user._id), user.username]));
+        const activity = page.map((row, i) => describeWalletMovement(address, row, chain[i], bySignature.get(row.signature),
+            names.get(String(bySignature.get(row.signature)?.userId))));
+        const escrowAddress = addresses.get('clash');
+        const stakeRows = key === 'clash' ? activity.filter(row => row.clashStakeMemo && row.peers.length === 1) : [];
+        if (stakeRows.length) {
+            const accounts = await User.find({ depositAddress: { $in: stakeRows.map(row => row.peers[0]) } })
+                .select('username depositAddress').lean();
+            const byAddress = new Map(accounts.map(user => [user.depositAddress, user]));
+            const findFunding = accounts.map(user => ({ [`paid.funding.${user._id}.signature`]: { $in: stakeRows.map(row => row.signature) } }));
+            const matches = findFunding.length ? await mongoose.connection.db.collection('external_game_matches')
+                .find({ 'paid.escrow': address, 'players.id': { $in: accounts.map(user => String(user._id)) }, $or: findFunding },
+                    { projection: { 'paid.funding': 1 } }).limit(stakeRows.length).toArray() : [];
+            for (const row of stakeRows) {
+                const user = byAddress.get(row.peers[0]);
+                if (!user || !matches.some(match => match.paid.funding[String(user._id)]?.signature === row.signature)) continue;
+                row.reason = 'Clash stake';
+                row.username = user.username;
+            }
+        }
+        const withdrawalIds = activity.filter(row => row.clashWithdrawalMemo).map(row => row.signature);
+        if ((key === 'clash' || key === 'vault') && escrowAddress && withdrawalIds.length) {
+            const withdrawals = await mongoose.connection.db.collection('external_game_sol_journal')
+                .find({ kind: 'owner_withdrawal', escrow: escrowAddress, signature: { $in: withdrawalIds } },
+                    { projection: { signature: 1 } }).toArray();
+            const known = new Set(withdrawals.map(row => row.signature));
+            for (const row of activity) if (known.has(row.signature)) row.reason = 'Clash owner withdrawal';
+        }
+        const matchIds = [...new Set(activity.map(row => row.matchId).filter(Boolean))];
+        if (matchIds.length) {
+            const [matches, settlements] = await Promise.all([
+                mongoose.connection.db.collection('external_game_matches')
+                    .find({ _id: { $in: matchIds }, 'paid.settlementSignature': { $in: ids } },
+                        { projection: { players: 1, 'paid.status': 1, 'paid.settlementSignature': 1, 'result.winnerId': 1 } }).toArray(),
+                mongoose.connection.db.collection('external_game_sol_journal')
+                    .find({ _id: { $in: matchIds.map(id => `clash:${id}`) }, signature: { $in: ids } },
+                        { projection: { signature: 1, transfers: 1 } }).toArray(),
+            ]);
+            const byMatchSignature = new Map(matches.map(row => [row.paid.settlementSignature, row]));
+            const bySettlementSignature = new Map(settlements.map(row => [row.signature, row]));
+            for (const row of activity) {
+                const match = byMatchSignature.get(row.signature);
+                if (!match) continue;
+                const refund = match.paid.status === 'refunded';
+                row.reason = refund ? 'Clash stake refund' : key === 'vault' ? 'Clash platform fee' : 'Clash winner payout';
+                const recipients = refund
+                    ? (bySettlementSignature.get(row.signature)?.transfers || []).filter(transfer => transfer.kind === 'refund').map(transfer => transfer.recipientId)
+                    : [match.result?.winnerId];
+                row.username = match.players.filter(player => recipients.includes(player.id)).map(player => player.name).join(' & ');
+            }
+        }
+        res.json({ configured: true, activity: activity.map(({ clashStakeMemo, clashWithdrawalMemo, ...row }) => row), hasMore: signatures.length > limit });
+    } catch (error) {
+        console.error('Admin wallet activity unavailable:', error.message);
+        res.status(503).json({ message: 'On-chain activity could not be loaded. Try again.' });
+    }
+});
+
+app.get('/api/admin/dashboard/tournament-wallet-ownership', authenticateAdmin, async (_req, res) => {
+    try {
+        const filter = { $or: [{ tournamentRewardsLamports: { $gt: 0 } }, { tournamentRewardClaimReservedLamports: { $gt: 0 } }] };
+        const [users, [total], tournaments] = await Promise.all([
+            User.find(filter).select('username tournamentRewardsLamports tournamentRewardClaimReservedLamports')
+                .sort({ tournamentRewardsLamports: -1 }).limit(12).lean(),
+            User.aggregate([{ $match: filter }, { $group: { _id: null, owners: { $sum: 1 },
+                available: { $sum: '$tournamentRewardsLamports' }, reserved: { $sum: '$tournamentRewardClaimReservedLamports' } } }]),
+            Tournament.find({ status: { $in: ['scheduled', 'live', 'settling'] }, totalCollectedLamports: { $gt: 0 } })
+                .select('name status totalCollectedLamports totalAttempts').sort({ startAt: 1 }).limit(12).lean(),
+        ]);
+        res.json({ users, total, tournaments });
+    } catch (error) {
+        res.status(503).json({ message: 'Tournament ownership could not be loaded.' });
+    }
+});
+
+async function clashEscrowIsDedicated() {
+    const address = clashPayments?.escrowAddress;
+    if (!address || [HOUSE_WALLET_ADDRESS, REWARD_WALLET_ADDRESS, TOURNAMENT_WALLET_ADDRESS, OWNER_VAULT_ADDRESS,
+        ...listBRHouseWallets().map(wallet => wallet.address)].includes(address)) return false;
+    return !await User.exists({ depositAddress: address });
+}
+
+app.get('/api/admin/dashboard/clash-escrow', authenticateAdmin, async (_req, res) => {
+    try {
+        const [escrow, dedicated] = await Promise.all([externalGames.escrowOverview(), clashEscrowIsDedicated()]);
+        if (escrow) {
+            const ids = [...new Set([...escrow.matches.flatMap(match => match.players.map(player => player.id)),
+                ...escrow.withdrawals.map(row => row.actorId)].filter(id => /^[a-f0-9]{24}$/i.test(id)))];
+            const users = await User.find({ _id: { $in: ids } }).select('username').lean();
+            const byId = new Map(users.map(user => [String(user._id), user.username]));
+            for (const match of escrow.matches) for (const player of match.players) player.username = byId.get(player.id);
+            for (const row of escrow.withdrawals) row.username = byId.get(row.actorId);
+        }
+        res.json({ escrow, dedicated });
+    } catch (error) {
+        console.error('Admin Clash Escrow report unavailable:', error.message);
+        res.status(503).json({ message: 'Clash Escrow details could not be loaded.' });
+    }
+});
+
+app.post('/api/admin/dashboard/clash-escrow/withdraw', sensitiveRateLimit({ limit: 5, windowMs: 60_000 }), authenticateAdmin, async (req, res) => {
+    try {
+        if (req.body?.confirmation !== 'WITHDRAW CLASH SURPLUS') return res.status(400).json({ message: 'Confirmation required.' });
+        if (!await clashEscrowIsDedicated()) return res.status(409).json({ message: 'Withdrawals require a dedicated Clash Escrow and configured Owner Vault.' });
+        res.status(202).json(await externalGames.withdrawEscrow({ id: String(req.adminUser._id) }, req.body.amountLamports));
+    } catch (error) {
+        if (error.status) return res.status(error.status).json({ message: error.message });
+        console.error('Clash Escrow withdrawal not started:', error.message);
+        res.status(503).json({ message: 'Check the withdrawal history before trying again.' });
+    }
+});
+
+app.post('/api/admin/dashboard/clash-escrow/matches/:matchId/refund', sensitiveRateLimit({ limit: 5, windowMs: 60_000 }), authenticateAdmin, async (req, res) => {
+    try {
+        if (!externalGames.policy.enabled) return res.status(409).json({ message: 'Enable Clash processing before requesting a refund.' });
+        res.json(await externalGames.reviewPaidMatch({ id: String(req.adminUser._id) }, req.params.matchId, 'refund', req.body?.note));
+    } catch (error) {
+        if (error.status) return res.status(error.status).json({ message: error.message });
+        res.status(503).json({ message: 'The refund request could not be recorded.' });
     }
 });
 
@@ -15004,26 +15094,6 @@ io.on('connection', (socket) => {
         return room && player ? { room, player } : null;
     };
 
-    const emitGameSocial = (context, event, payload) => {
-        const mode = context.player.mode;
-        const spectators = context.room.isCompetitiveSlither
-            ? (context.room.competitiveSpectators || [])
-            : context.room.isSurviv || mode === 'slither'
-                ? (context.room.spectators || [])
-                : mode === 'agar'
-                    ? (context.room.agarSpectators || [])
-                    : [];
-        const recipients = [...(context.room.players || []), ...spectators];
-        const emitted = new Set();
-        for (const recipient of recipients) {
-            if (!recipient?.id || recipient.isBot || recipient.disconnected) continue;
-            if (!context.room.isBattleRoyale && mode && recipient.mode && recipient.mode !== mode) continue;
-            if (emitted.has(recipient.id)) continue;
-            emitted.add(recipient.id);
-            io.to(recipient.id).emit(event, payload);
-        }
-    };
-
     socket.on('gameChatSend', (payload = {}) => {
         const now = Date.now();
         if (now - socialRate.chatWindowAt > 5000) {
@@ -15037,7 +15107,7 @@ io.on('connection', (socket) => {
             ? payload.message.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180)
             : '';
         if (!message) return;
-        emitGameSocial(context, 'gameChatMessage', {
+        emitGameSocial(io, context.room, context.player.mode, 'gameChatMessage', {
             id: `${socket.id}:${now}`,
             sender: String(context.player.name || context.player.username || 'Player').slice(0, 32),
             message,
@@ -15053,11 +15123,15 @@ io.on('connection', (socket) => {
             socialRate.emoteCount = 0;
         }
         if (++socialRate.emoteCount > 4) return;
-        const allowed = new Set(['?', '\u{1F44E}', '\u{1F3AF}', '\u{1F451}', '\u{1F480}', '\u{1F602}', '\u{2764}\u{FE0F}', '\u{1F44D}']);
+        const allowed = new Set([
+            '\u{1F604}', '\u{1F602}', '\u{1F62D}', '\u{1F621}', '?', '\u{1F44D}', '\u{1F44E}', '\u{1F480}',
+            // Older clients may still have the previous wheel loaded.
+            '\u{1F3AF}', '\u{1F451}', '\u{2764}\u{FE0F}',
+        ]);
         const emote = typeof payload?.emote === 'string' && allowed.has(payload.emote) ? payload.emote : null;
         const context = emote ? resolveGameSocialContext() : null;
         if (!context || context.player.disconnected) return;
-        emitGameSocial(context, 'gameEmote', {
+        emitGameSocial(io, context.room, context.player.mode, 'gameEmote', {
             id: `${socket.id}:${now}`,
             playerId: context.player.id,
             sender: String(context.player.name || context.player.username || 'Player').slice(0, 32),
@@ -15851,6 +15925,7 @@ function processRoom(room) {
 
                                 victim.cells = victim.cells.filter(c => c.id !== otherCell.id);
                                 if (victim.cells.length === 0) {
+                                    emitGameKill(io, room, 'agar', player, victim);
                                     if (!victim.isBot) {
                                         keepAgarSpectator(room, victim);
                                         io.to(victim.id).emit('RIP');
