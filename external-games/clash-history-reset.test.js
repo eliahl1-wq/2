@@ -54,3 +54,91 @@ test('review does not write; apply archives only the reviewed Clash rows and lea
     assert.deepEqual(writes[0].update, { $set: { testArchivedAt: new Date(0) } });
     assert.equal(writes[1].action, 'clash_test_history_archived');
 });
+
+const p1 = '1'.repeat(24), p2 = '2'.repeat(24);
+const matchId = 'locked', signature = 'stake-signature', amountLamports = 10_000_000;
+const ownerMatch = {
+    _id: matchId, state: 'completed', entry: 'sol', players: [{ id: p1 }, { id: p2 }], quote: { stakeLamports: amountLamports },
+    paid: { closed: false, status: 'awaiting_review', escrow: 'escrow', vault: 'vault', feePayer: 'escrow',
+        funding: { [p1]: { state: 'confirmed', signature,
+            intent: { matchId, playerId: p1, source: 'original-funder', escrow: 'escrow', amountLamports },
+            hold: { matchId, playerId: p1, state: 'confirmed', amountLamports, reference: signature } } } },
+};
+function fixtures(initialRow = ownerMatch) {
+    const writes = [];
+    let prior = null;
+    const matchCollection = {
+        find: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [free, initialRow] }) }) }),
+        findOne: async () => initialRow,
+        updateOne: async (filter, update) => { writes.push(['release', filter, update]); return { modifiedCount: 1 }; },
+        updateMany: async (filter, update) => { writes.push(['archive', filter, update]); return { modifiedCount: 2 }; },
+    };
+    return {
+        writes,
+        setPrior(record) { prior = record; },
+        db: { collection(name) {
+            if (name === 'external_game_control') return { findOne: async () => settings, findOneAndUpdate: async () => settings };
+            if (name === 'external_game_matches') return matchCollection;
+            if (name === 'external_game_sol_journal') return { findOne: async () => prior };
+            if (name === 'external_game_audit') return { insertOne: async event => writes.push(['audit', event]) };
+            throw new Error('Unexpected collection: ' + name);
+        } },
+        payments: {
+            escrowAddress: 'escrow', platformVault: 'vault',
+            reconcileFunding: async (a, maySend) => {
+                assert.equal(maySend, false);
+                return { state: 'confirmed', hold: a.hold };
+            },
+            escrowBalanceAboveRent: async () => amountLamports,
+            inspectSettlementAttempt: async () => 'failed',
+        },
+    };
+}
+
+test('releases exactly the verified test liability, archives atomically and never sends SOL', async () => {
+    const { db, payments, writes } = fixtures();
+    const plan = await inspectOrArchive(db, {}, null, Date.now, payments);
+    assert.deepEqual(plan.release, { matchId, escrow: 'escrow', amountLamports });
+    assert.equal(writes.length, 0);
+    const result = await inspectOrArchive(db, {}, plan.reviewToken, () => 0, payments);
+    assert.deepEqual(result, { archived: 2, archivedAt: new Date(0), releasedLamports: amountLamports, escrow: 'escrow' });
+    assert.deepEqual(writes.map(x => x[0]), ['release', 'archive', 'audit']);
+    assert.equal(writes[0][2].$set['paid.closed'], true);
+    assert.equal(writes[0][2].$set['paid.settlementSignature'], undefined);
+    assert.deepEqual(writes[2][1].ownerTestRelease.fundingSignatures, [signature]);
+});
+
+test('apply rechecks and blocks if a settlement is signed after the preview', async () => {
+    const { db, payments, writes, setPrior } = fixtures();
+    const plan = await inspectOrArchive(db, {}, null, Date.now, payments);
+    setPrior({ signature: 'new-settlement' });
+    await assert.rejects(inspectOrArchive(db, {}, plan.reviewToken, Date.now, payments), /reset is blocked/);
+    assert.deepEqual(writes, []);
+});
+
+test('a refund journal stays intact and releases only after an exact matching finalized failure', async () => {
+    const row = { ...ownerMatch, paid: { ...ownerMatch.paid, status: 'settlement_review', decision: 'refund' } };
+    const { db, payments, setPrior } = fixtures(row);
+    setPrior({ signature: 'failed-refund', transfers: [{ kind: 'refund', recipientId: p1, to: 'original-funder', amountLamports }] });
+    for (const status of ['pending', 'unknown', 'settled']) {
+        const blocked = await inspectOrArchive(db, {}, null, Date.now, { ...payments, inspectSettlementAttempt: async () => status });
+        assert.equal(blocked.reviewToken, null);
+    }
+    const plan = await inspectOrArchive(db, {}, null, Date.now, payments);
+    assert.equal(plan.release.amountLamports, amountLamports);
+    setPrior({ signature: 'failed-refund', transfers: [{ kind: 'refund', recipientId: p1, to: 'wrong', amountLamports }] });
+    assert.equal((await inspectOrArchive(db, {}, null, Date.now, payments)).reviewToken, null);
+});
+
+test('rejects uncertain funding, verified results, alternate custody or a short escrow wallet', async () => {
+    for (const row of [
+        { ...ownerMatch, result: { verifiedAt: new Date(0) } },
+        { ...ownerMatch, paid: { ...ownerMatch.paid, escrow: 'different' } },
+        { ...ownerMatch, paid: { ...ownerMatch.paid, funding: { ...ownerMatch.paid.funding, [p2]: { state: 'pending' } } } },
+    ]) {
+        const { db, payments } = fixtures(row);
+        assert.equal((await inspectOrArchive(db, {}, null, Date.now, payments)).reviewToken, null);
+    }
+    const { db, payments } = fixtures();
+    assert.equal((await inspectOrArchive(db, {}, null, Date.now, { ...payments, escrowBalanceAboveRent: async () => 0 })).reviewToken, null);
+});

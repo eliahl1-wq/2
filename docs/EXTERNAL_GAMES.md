@@ -56,15 +56,14 @@ The payout and platform fee are journaled and sent atomically in one transaction
 
 ## Resetting confirmed test-only history
 
-Do not reset or rotate the escrow wallet while a match still holds funds. For a test match with no verified winner and confidently reconciled deposits, use **Admin → Wallets → Clash Escrow → Refund original stakes** where permitted. Wait for on-chain finality and verify the match is no longer open. An already-finalized settlement should be rechecked, not paid a second time; do not bypass the admin recovery checks.
+Use this maintenance command only when the owner confirms every unarchived Clash Royale match and all unresolved stakes are their own tests. The escrow address and keys stay unchanged.
 
-Only use the following maintenance command after the owner has confirmed that **every** currently unarchived Clash Royale match was a test. With the updated service deployed and Clash matchmaking paused, run from a trusted runtime that already has the intended database configured:
+1. Pause Clash matchmaking and deploy the updated backend so its history queries exclude archived tests.
+2. In a trusted runtime with the intended production configuration already loaded, run `node scripts/reset-clash-test-history.mjs --release-owner-test`. This is a read-only preview. Verify the match count, escrow address, release amount and review token.
+3. Run `node scripts/reset-clash-test-history.mjs --release-owner-test --apply REVIEW_TOKEN` with that exact token. This closes only the reviewed test reservation and archives the test match history in one database transaction. It neither signs nor sends SOL.
+4. Verify the history and stats are empty and the open count is zero in **Admin → Wallets → Clash Escrow**. The normal withdrawal still controls the amount available, destination (configured Owner Vault), fee and reserves. Resume matchmaking if appropriate.
 
-1. Run `node scripts/reset-clash-test-history.mjs` to see counts and blockers. It does not write to the database.
-2. If the review shows no blockers and covers exactly the expected test data, run `node scripts/reset-clash-test-history.mjs --apply REVIEW_TOKEN` with that review's token. A changed match set, unclosed paid match, pending withdrawal, or live match blocks the batch.
-3. Verify that both Clash modes have empty match histories and reset statistics, then resume matchmaking if appropriate.
-
-This archives the matches from the game and admin lists while retaining audit records, settlement records and anti-replay fingerprints. No wallet address, balance, key, or other game is changed.
+The opt-in release accepts only one unresolved test match with on-chain verified original funding, current custody, sufficient escrow balance and no outstanding signed payout or refund. An exact matching refund that Solana proves failed at finality does not block the reset; unconfirmed, unknown, or successful settlements do. Do not edit the database to bypass those checks. If no unpaid stakes remain, omit `--release-owner-test` for history-only cleanup. Match records, settlement journals, and replay-protection fingerprints are retained.
 
 ## Tests and changed areas
 
