@@ -623,15 +623,69 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         });
     }
 
+    function originalRefundFunding(match, actor) {
+        const { paid, players } = match;
+        if (!escrowRecoveryOptions(match).canRecheck || (paid.decision != null && paid.decision !== 'refund')
+            || players?.length !== 2 || new Set(players.map(p => p.id)).size !== 2
+            || players.some(p => typeof p?.tag !== 'string')) return null;
+        const verdict = automaticPaidDecision(match);
+        if (verdict === 'payout' || (['completed', 'disputed'].includes(match.state)
+            && verdict !== 'refund' && players.some(p => p.id === actor.id))) return null;
+        const attempts = [];
+        for (const [playerId, attempt] of Object.entries(paid.funding)) {
+            if (!players.some(p => p.id === playerId) || !attempt) return null;
+            if (attempt.state === 'failed' && !attempt.hold) continue;
+            const { intent, hold, signature } = attempt;
+            if (attempt.state !== 'confirmed' || !signature || hold?.reference !== signature
+                || intent?.playerId !== playerId || intent?.matchId !== match._id || intent?.escrow !== paid.escrow
+                || intent?.amountLamports !== match.quote?.stakeLamports || !intent?.source) return null;
+            attempts.push(attempt);
+        }
+        try {
+            const plan = planClashSettlement({ matchId: match._id, playerIds: players.map(p => p.id),
+                quote: match.quote, holds: attempts.map(a => a.hold), state: attempts.length === 1 ? 'unfunded_refund' : 'cancelled' });
+            return plan.status === 'planned' && plan.transfers.length ? attempts : null;
+        } catch { return null; }
+    }
+
     async function recoverEscrowMatch(actor, matchId, action, confirmation) {
         if (!payments || !roomPattern.test(matchId)) throw blocked();
         if (!policy.enabled) throw conflict('Clash processing is disabled; no funds have moved.');
-        if (!['approve_verified', 'recheck', 'owner_test_vault'].includes(action)) throw externalError(400, 'Unknown recovery action.');
+        if (!['approve_verified', 'recheck', 'owner_test_vault', 'refund_original'].includes(action)) throw externalError(400, 'Unknown recovery action.');
+        if (action === 'refund_original' && confirmation !== 'REFUND ORIGINAL CLASH STAKES') throw externalError(400, 'Confirmation required.');
         if (action === 'owner_test_vault' && confirmation !== 'RETURN OWNER TEST STAKES') throw externalError(400, 'Confirmation required.');
         return transaction(async (db, opt, settings) => {
             const filter = { ...openEscrowMatches(), _id: matchId };
             const match = await db.matches.findOne(filter, opt);
             if (!match) throw blocked();
+            if (action === 'refund_original') {
+                if (!actor.admin) throw blocked();
+                if (settings.escrowWithdrawalId) throw conflict('Wait for the pending escrow withdrawal to reconcile.');
+                if (!escrowRecoveryOptions(match).canRecheck) throw conflict('The match is not in a recoverable, finished state.');
+                const verdict = automaticPaidDecision(match);
+                if (verdict === 'payout' || (match.paid.decision != null && match.paid.decision !== 'refund')) {
+                    throw conflict('A winner or a different settlement is already recorded.');
+                }
+                if (['completed', 'disputed'].includes(match.state) && verdict !== 'refund'
+                    && match.players.some(p => p.id === actor.id)) {
+                    throw conflict('A participating admin cannot decide a disputed refund because of a conflict of interest.');
+                }
+                const attempts = originalRefundFunding(match, actor);
+                if (!attempts) throw conflict('At least one deposit must be confirmed and no deposits may still be uncertain.');
+                if (await db.journal.findOne({ _id: `clash:${matchId}` }, { ...opt, projection: { _id: 1 } })) {
+                    throw conflict('A settlement is already recorded. Recheck it rather than creating a second transfer.');
+                }
+                const finalized = await Promise.all(attempts.map(a => payments.reconcileFunding(a, false)));
+                if (finalized.some((a, i) => a.state !== 'confirmed' || a.hold?.reference !== attempts[i].signature)) {
+                    throw conflict('Solana could not re-verify the original deposits.');
+                }
+                const updated = await db.matches.updateOne({ ...filter, 'paid.status': match.paid.status,
+                    'paid.decision': match.paid.decision ?? null }, { $set: { 'paid.closed': false, 'paid.decision': 'refund',
+                    'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
+                if (updated.matchedCount !== 1) throw conflict('Match status changed. Refresh Clash Escrow.');
+                await auditEvent(db, opt, actor.id, 'sol_original_stakes_refund', { matchId, signatures: attempts.map(a => a.signature) });
+                return { ok: true, recovery: 'refund' };
+            }
             if (action === 'owner_test_vault') {
                 if (!actor.admin) throw blocked();
                 if (settings.escrowWithdrawalId) throw conflict('Wait for the pending escrow withdrawal to reconcile.');

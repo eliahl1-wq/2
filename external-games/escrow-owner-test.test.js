@@ -62,7 +62,9 @@ function setup() {
         consent: p => service.consentOwnerTest({ id: p }, id, consentConfirmation),
         prior: () => { prior = { _id: `clash:${id}` }; },
         failChain: () => { chain = false; },
-        approve: (admin = true) => service.recoverEscrowMatch({ id: alice, admin }, id, 'owner_test_vault', approveConfirmation) };
+        approve: (admin = true) => service.recoverEscrowMatch({ id: alice, admin }, id, 'owner_test_vault', approveConfirmation),
+        refund: (adminId = other, admin = true, confirmation = 'REFUND ORIGINAL CLASH STAKES') =>
+            service.recoverEscrowMatch({ id: adminId, admin }, id, 'refund_original', confirmation) };
 }
 
 test('two original owner accounts must each consent; only admin can queue the verified test return', async () => {
@@ -98,4 +100,36 @@ test('flags alone, an unverified debit, or an existing journal never unlock a ma
     const i = setup(); await i.consent(alice); await i.consent(bob);
     i.row.paid.funding[bob].state = 'review';
     await assert.rejects(i.approve(), /Both original owner accounts/);
+});
+
+test('original refunds are independent of owner markers and preserve the original wallets', async () => {
+    const f = setup();
+    delete f.accounts[alice].isOwnerAccount;
+    delete f.accounts[bob].isOwnerAccount;
+    await assert.rejects(f.refund(alice), /conflict of interest/);
+    await assert.rejects(f.refund(other, false), { status: 404 });
+    await assert.rejects(f.refund(other, true, 'wrong'), { status: 400 });
+    assert.deepEqual(await f.refund(), { ok: true, recovery: 'refund' });
+    assert.deepEqual(f.checks, [false, false]);
+    await f.service.tick();
+    assert.deepEqual([...f.transfers().payoutWallets.values()], ['wallet-0', 'wallet-1']);
+    assert.equal(f.row.paid.status, 'refunded');
+});
+
+test('a live match, unresolved deposit, verified winner or prior journal prevents new refunds', async () => {
+    for (const change of [
+        f => f.row.state = 'battle',
+        f => f.row.paid.funding[bob].state = 'review',
+        f => {
+            f.row.fingerprint = 'verified';
+            f.row.evidence = [{ sources: 3, fingerprint: 'verified', score: [2, 1], winnerTag: 'A' }];
+            f.row.result = { winnerId: alice, scores: { [alice]: 2, [bob]: 1 }, verifiedAt: new Date() };
+        },
+        f => f.prior(),
+        f => f.failChain(),
+    ]) {
+        const f = setup(); change(f);
+        await assert.rejects(f.refund(), { status: 409 });
+        assert.equal(f.row.paid.decision, undefined);
+    }
 });
