@@ -654,6 +654,17 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         if (!['approve_verified', 'recheck', 'owner_test_vault', 'refund_original'].includes(action)) throw externalError(400, 'Unknown recovery action.');
         if (action === 'refund_original' && confirmation !== 'REFUND ORIGINAL CLASH STAKES') throw externalError(400, 'Confirmation required.');
         if (action === 'owner_test_vault' && confirmation !== 'RETURN OWNER TEST STAKES') throw externalError(400, 'Confirmation required.');
+        const key = `clash:${matchId}`;
+        let examined = null;
+        if (action === 'refund_original') {
+            if (!actor.admin) throw blocked();
+            // The signed attempt is selected server-side; callers cannot supply a
+            // signature. Read Solana before acquiring the shared escrow lock.
+            const db = await prepare();
+            const record = await db.journal.findOne({ _id: key }, { projection: { signature: 1 }, readConcern: { level: 'majority' } });
+            if (record) examined = { signature: record.signature,
+                status: await payments.inspectSettlementAttempt?.(record.signature) || 'unknown' };
+        }
         return transaction(async (db, opt, settings) => {
             const filter = { ...openEscrowMatches(), _id: matchId };
             const match = await db.matches.findOne(filter, opt);
@@ -663,8 +674,17 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 if (settings.escrowWithdrawalId) throw conflict('Wait for the pending escrow withdrawal to reconcile.');
                 if (!escrowRecoveryOptions(match).canRecheck) throw conflict('The match is not in a recoverable, finished state.');
                 const verdict = automaticPaidDecision(match);
+                const record = await db.journal.findOne({ _id: key }, { ...opt, projection: { signature: 1, transfers: 1 } });
+                const priorStatus = record?.signature && record.signature === examined?.signature ? examined.status : 'unknown';
+                if (record && priorStatus !== 'failed') {
+                    if (priorStatus === 'settled') throw conflict('Solana confirms the previous settlement. Recheck the match to update its status.');
+                    if (priorStatus === 'pending') throw conflict('The previous settlement is still pending. No new transfer was sent.');
+                    throw conflict('A settlement is already recorded, but Solana could not confirm what happened. No new transfer was sent.');
+                }
                 if (verdict === 'payout' || (match.paid.decision != null && match.paid.decision !== 'refund')) {
-                    throw conflict('A winner or a different settlement is already recorded.');
+                    throw conflict(priorStatus === 'failed'
+                        ? 'The previous transaction failed, but a different result is recorded. Refund cannot change the recorded result.'
+                        : 'A winner or a different settlement is already recorded.');
                 }
                 if (['completed', 'disputed'].includes(match.state) && verdict !== 'refund'
                     && match.players.some(p => p.id === actor.id)) {
@@ -672,8 +692,12 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 }
                 const attempts = originalRefundFunding(match, actor);
                 if (!attempts) throw conflict('At least one deposit must be confirmed and no deposits may still be uncertain.');
-                if (await db.journal.findOne({ _id: `clash:${matchId}` }, { ...opt, projection: { _id: 1 } })) {
-                    throw conflict('A settlement is already recorded. Recheck it rather than creating a second transfer.');
+                if (record && (match.paid.status !== 'settlement_review' || match.paid.decision !== 'refund'
+                    || match.paid.failedRefundSignature || !Array.isArray(record.transfers)
+                    || record.transfers.length !== attempts.length || attempts.some(a => !record.transfers.some(t =>
+                        t.kind === 'refund' && t.recipientId === a.intent.playerId && t.to === a.intent.source
+                        && t.amountLamports === a.intent.amountLamports)))) {
+                    throw conflict('The previous transaction failed, but its original refund cannot be retried automatically.');
                 }
                 const finalized = await Promise.all(attempts.map(a => payments.reconcileFunding(a, false)));
                 if (finalized.some((a, i) => a.state !== 'confirmed' || a.hold?.reference !== attempts[i].signature)) {
@@ -681,9 +705,18 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 }
                 const updated = await db.matches.updateOne({ ...filter, 'paid.status': match.paid.status,
                     'paid.decision': match.paid.decision ?? null }, { $set: { 'paid.closed': false, 'paid.decision': 'refund',
-                    'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
+                    'paid.status': 'processing', 'paid.nextCheck': new Date(clock()),
+                    ...(record && { 'paid.failedRefundSignature': record.signature }) } }, opt);
                 if (updated.matchedCount !== 1) throw conflict('Match status changed. Refresh Clash Escrow.');
-                await auditEvent(db, opt, actor.id, 'sol_original_stakes_refund', { matchId, signatures: attempts.map(a => a.signature) });
+                if (record) {
+                    // This exact signed refund is finalized with an error on Solana:
+                    // its transfers were not executed. Retire it and queue at most
+                    // one replacement in the same database transaction.
+                    const retired = await db.journal.deleteOne({ _id: key, signature: record.signature }, opt);
+                    if (retired.deletedCount !== 1) throw conflict('Settlement changed. Refresh Clash Escrow.');
+                }
+                await auditEvent(db, opt, actor.id, 'sol_original_stakes_refund', { matchId, signatures: attempts.map(a => a.signature),
+                    ...(record && { previousFailedSignature: record.signature }) });
                 return { ok: true, recovery: 'refund' };
             }
             if (action === 'owner_test_vault') {

@@ -18,7 +18,7 @@ function setup() {
     const row = { _id: id, entry: 'sol', state: 'completed', quote, players: [{ id: alice, tag: 'A' }, { id: bob, tag: 'B' }],
         paid: { escrow: 'escrow', feePayer: 'fees', vault, status: 'awaiting_review', closed: false, funding } };
     const ctrl = {}, audit = [], checks = [];
-    let prior, chain = true, transfers = null;
+    let prior, settlementState = 'unknown', chain = true, transfers = null;
     const set = (doc, path, value) => {
         const keys = path.split('.'), field = keys.pop();
         const container = keys.reduce((record, key) => (record[key] ??= {}), doc);
@@ -43,7 +43,14 @@ function setup() {
     const collections = {
         external_game_control: { updateOne: async () => {}, findOne: async () => ctrl, findOneAndUpdate: async () => ctrl },
         external_game_matches: matches, external_game_seats: { findOne: async () => null },
-        external_game_sol_journal: { findOne: async () => prior },
+        external_game_sol_journal: {
+            findOne: async () => prior,
+            deleteOne: async filter => {
+                if (prior?._id !== filter._id || prior?.signature !== filter.signature) return { deletedCount: 0 };
+                prior = null;
+                return { deletedCount: 1 };
+            },
+        },
         external_game_audit: { insertOne: async event => audit.push(event) },
     };
     const db = { collection: name => ({ createIndex: async () => {}, ...collections[name] }) };
@@ -51,6 +58,7 @@ function setup() {
     const User = { findById: p => ({ select: () => ({ lean: async () => accounts[p] }) }) };
     const payments = {
         escrowAddress: 'escrow', feePayerAddress: 'fees', platformVault: vault,
+        inspectSettlementAttempt: async signature => { assert.equal(signature, prior?.signature); return settlementState; },
         reconcileFunding: async (a, maySend) => { checks.push(maySend); return chain ? a : { state: 'review' }; },
         disbursement: () => ({ prepare: async value => {
             transfers = value; return { _id: 'pinned-settlement' };
@@ -61,6 +69,15 @@ function setup() {
     return { row, accounts, audit, checks, service, transfers: () => transfers,
         consent: p => service.consentOwnerTest({ id: p }, id, consentConfirmation),
         prior: () => { prior = { _id: `clash:${id}` }; },
+        signedRefund: (status, change = () => {}) => {
+            row.paid.status = 'settlement_review';
+            row.paid.decision = 'refund';
+            settlementState = status;
+            prior = { _id: `clash:${id}`, signature: 'first-refund', transfers: Object.values(row.paid.funding).map(a => ({
+                kind: 'refund', recipientId: a.intent.playerId, to: a.intent.source, amountLamports: a.intent.amountLamports,
+            })) };
+            change(prior);
+        },
         failChain: () => { chain = false; },
         approve: (admin = true) => service.recoverEscrowMatch({ id: alice, admin }, id, 'owner_test_vault', approveConfirmation),
         refund: (adminId = other, admin = true, confirmation = 'REFUND ORIGINAL CLASH STAKES') =>
@@ -131,5 +148,34 @@ test('a live match, unresolved deposit, verified winner or prior journal prevent
         const f = setup(); change(f);
         await assert.rejects(f.refund(), { status: 409 });
         assert.equal(f.row.paid.decision, undefined);
+    }
+});
+
+test('one replacement for a finalized failed refund preserves the original wallets', async () => {
+    const f = setup();
+    f.signedRefund('failed');
+    assert.deepEqual(await f.refund(), { ok: true, recovery: 'refund' });
+    assert.equal(f.row.paid.failedRefundSignature, 'first-refund');
+    assert.equal(f.transfers(), null);
+    await f.service.tick();
+    assert.deepEqual([...f.transfers().payoutWallets.values()], ['wallet-0', 'wallet-1']);
+    assert.equal(f.row.paid.status, 'refunded');
+});
+
+test('recorded outcomes and unresolved or completed signatures cannot be turned into refunds', async () => {
+    for (const [status, mutate, reason] of [
+        ['unknown', () => {}, /could not confirm/],
+        ['pending', () => {}, /still pending/],
+        ['settled', () => {}, /confirms the previous settlement/],
+        ['failed', f => { f.row.paid.decision = 'payout'; }, /different result/],
+        ['failed', f => f.signedRefund('failed', prior => { prior.transfers[0].to = vault; }), /cannot be retried/],
+        ['failed', f => { f.row.paid.failedRefundSignature = 'older'; }, /cannot be retried/],
+    ]) {
+        const f = setup();
+        f.signedRefund(status);
+        mutate(f);
+        await assert.rejects(f.refund(), reason);
+        assert.equal(f.transfers(), null);
+        assert.equal(f.row.paid.status, 'settlement_review');
     }
 });

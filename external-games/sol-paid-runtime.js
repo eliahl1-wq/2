@@ -114,6 +114,17 @@ export function createClashPaidRuntime({ env, rpc, walletFor, getSolPrice = () =
             }
             return { state: 'pending' };
         },
+        async inspectSettlementAttempt(signature) {
+            if (typeof signature !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature)) return 'unknown';
+            let status;
+            try {
+                if (bs58.decode(signature).length !== 64) return 'unknown';
+                status = (await rpc.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
+            } catch { return 'unknown'; }
+            if (status?.confirmationStatus !== 'finalized') return status ? 'pending' : 'unknown';
+            if (status.err === null) return 'settled';
+            return status.err && (typeof status.err === 'object' || typeof status.err === 'string') ? 'failed' : 'unknown';
+        },
         async escrowBalanceAboveRent() {
             const [balance, reserve] = await Promise.all([rpc.getBalance(escrow.publicKey, 'finalized'), rpc.getMinimumBalanceForRentExemption(0)]);
             return balance - reserve;

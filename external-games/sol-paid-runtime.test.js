@@ -75,3 +75,25 @@ test('new stakes charge the player the network fee, but transfer only the exact 
     assert.ok(oldTx.verifySignatures() && oldTx.feePayer.equals(feePayer.publicKey));
     assert.equal(oldTx.signatures.length, 2);
 });
+
+test('settlement inspection is read-only and requires finalized proof of failure', async () => {
+    const signature = bs58.encode(Buffer.alloc(64, 42));
+    let chainStatus;
+    const runtime = createClashPaidRuntime({ env, rpc: { async getSignatureStatuses(sigs, options) {
+        assert.deepEqual(sigs, [signature]);
+        assert.deepEqual(options, { searchTransactionHistory: true });
+        if (chainStatus === 'offline') throw new Error('RPC unavailable');
+        return { value: [chainStatus] };
+    } } });
+    for (const [status, expected] of [
+        [null, 'unknown'], ['offline', 'unknown'],
+        [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'InvalidArgument'] } }, 'pending'],
+        [{ confirmationStatus: 'finalized', err: { InstructionError: [0, 'InvalidArgument'] } }, 'failed'],
+        [{ confirmationStatus: 'finalized', err: null }, 'settled'],
+        [{ confirmationStatus: 'finalized' }, 'unknown'],
+    ]) {
+        chainStatus = status;
+        assert.equal(await runtime.inspectSettlementAttempt(signature), expected);
+    }
+    assert.equal(await runtime.inspectSettlementAttempt('1'.repeat(65)), 'unknown');
+});
