@@ -37,7 +37,7 @@ test('a signed withdrawal keeps rent and refund buffer and can only send to Owne
     assert.deepEqual(calls, [attempt.wire], 'no new signature is broadcast after expiry');
 });
 
-test('open matches prevent withdrawals; journal and lock are written before worker broadcasts', async () => {
+test('uncertain matches block withdrawals; known principal stays reserved and the journal precedes broadcast', async () => {
     const control = {};
     let open = { _id: 'unresolved' }, journal, sends = 0, quoted = 0, committed = false;
     const collections = {
@@ -45,10 +45,10 @@ test('open matches prevent withdrawals; journal and lock are written before work
             findOne: async () => control, findOneAndUpdate: async () => control,
             updateOne: async (_query, update) => { Object.assign(control, update.$set); if (update.$unset) delete control.escrowWithdrawalId; },
         },
-        external_game_matches: { findOne: async query => {
+        external_game_matches: { find: query => {
             assert.deepEqual(query['paid.closed'], { $ne: true });
             assert.equal(query['paid.escrow'], 'escrow');
-            return open;
+            return { limit: () => ({ toArray: async () => open ? [open] : [] }) };
         } },
         external_game_sol_journal: {
             insertOne: async row => { journal = row; },
@@ -61,7 +61,7 @@ test('open matches prevent withdrawals; journal and lock are written before work
         const result = await work(); committed = true; return result;
     } }) }) };
     const payments = {
-        escrowAddress: 'escrow', platformVault: 'vault',
+        escrowAddress: 'escrow', feePayerAddress: 'escrow', platformVault: 'vault',
         quoteWithdrawal: async () => { quoted++; return { amount: 25 }; },
         signWithdrawal: (_quote, amount) => ({ amount, signature: 'sig', wire: 'signed-wire' }),
         reconcileWithdrawal: async attempt => {
@@ -74,11 +74,19 @@ test('open matches prevent withdrawals; journal and lock are written before work
     };
     const service = createExternalGames({ connection, payments, env: {} });
     const admin = { id: 'admin' };
-    await assert.rejects(service.withdrawEscrow(admin, 25), /still hold or may claim funds/);
+    await assert.rejects(service.withdrawEscrow(admin, 25), /Uncertain SOL match obligations/);
     assert.equal(quoted, 0);
-    open = null;
-    await assert.rejects(service.withdrawEscrow(admin, 26), /Available SOL changed/);
-    assert.deepEqual(await service.withdrawEscrow(admin, 25), { signature: 'sig', status: 'pending' });
+    open = { _id: 'legacy', state: 'completed', players: [{ id: 'alice' }, { id: 'bob' }],
+        quote: { stakeLamports: 10 }, paid: { escrow: 'escrow', feePayer: 'escrow', vault: 'vault',
+            status: 'awaiting_review', refundFeeReserved: 2, funding: {
+                alice: { state: 'confirmed', hold: { state: 'confirmed', matchId: 'legacy', playerId: 'alice',
+                    amountLamports: 10, reference: 'deposit-1' } }, bob: { state: 'pending' },
+            } } };
+    await assert.rejects(service.withdrawEscrow(admin, 1), /Uncertain SOL match obligations/);
+    assert.equal(quoted, 0);
+    open.paid.funding.bob.state = 'failed';
+    await assert.rejects(service.withdrawEscrow(admin, 14), /Available SOL changed/);
+    assert.deepEqual(await service.withdrawEscrow(admin, 13), { signature: 'sig', status: 'pending' });
     assert.equal(sends, 0);
     assert.equal(journal.actorId, 'admin');
     await assert.rejects(service.withdrawEscrow(admin, 25), /already being reconciled/);
