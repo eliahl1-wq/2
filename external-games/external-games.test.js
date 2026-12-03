@@ -330,7 +330,10 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
         escrowAddress: 'escrow', feePayerAddress: 'fees', platformVault: 'vault',
         prepareFunding: async (_match, playerId) => ({ state: 'pending', intent: { playerId, source: playerId }, wire: 'NEVER_EXPOSE' }),
         reconcileFunding: async attempt => ({ state: 'confirmed', hold: { matchId: id, playerId: attempt.intent.playerId, state: 'confirmed', amountLamports: quote.stakeLamports } }),
-        disbursement: () => ({ prepare: async input => { planned = input; return { _id: id }; }, reconcile: async () => ({ status: 'settled', signature: 'fixture-signature' }) }),
+        disbursement: () => ({ prepare: async input => {
+            planned = input;
+            return { _id: id, transfers: [{ kind: 'winner', amountLamports: 18_395_000 }], networkFeeLamports: 5000 };
+        }, reconcile: async () => ({ status: 'settled', signature: 'fixture-signature' }) }),
     };
     const service = createExternalGames({ connection, User, isAdmin, env: publicEnv, payments, clock: () => now, adapter: { health: () => ({ configured: true }) } });
     const room = `/matches/${id}`;
@@ -362,7 +365,8 @@ test('paid rooms require two explicit confirmed stakes and an independent admin 
         assert.equal((await call(A, review, 'POST', { decision: 'payout', note: 'Verified both records.' })).status, 200);
         await service.tick();
         assert.equal(planned.result.winnerId, B);
-        assert.equal(match.result.settlement.amountLamports, 18_400_000);
+        assert.equal(match.result.settlement.amountLamports, 18_395_000);
+        assert.equal(match.result.settlement.networkFeeLamports, 5000);
         assert.equal(match.paid.closed, true);
     });
 });

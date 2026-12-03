@@ -5,8 +5,8 @@ import { Keypair, SystemInstruction, Transaction } from '@solana/web3.js';
 import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
 import { quoteClashStake } from './sol-settlement-plan.js';
 
-function fixture() {
-    const escrow = Keypair.generate(), feePayer = Keypair.generate(), records = new Map(), sent = [];
+function fixture({ escrowPays = false } = {}) {
+    const escrow = Keypair.generate(), feePayer = escrowPays ? escrow : Keypair.generate(), records = new Map(), sent = [];
     const address = () => Keypair.generate().publicKey.toBase58();
     let status = null, height = 50, writes = 0;
     const journal = {
@@ -19,6 +19,11 @@ function fixture() {
     };
     const rpc = {
         getLatestBlockhash: async () => ({ blockhash: address(), lastValidBlockHeight: 100 }),
+        getFeeForMessage: async message => {
+            assert.equal(escrowPays, true);
+            assert.equal(message.header.numRequiredSignatures, 1);
+            return { value: 5000 };
+        },
         getSignatureStatuses: async ([signature], options) => {
             assert.equal(options.searchTransactionHistory, true);
             assert.equal(signature, records.get('clash:fixture').signature);
@@ -59,6 +64,27 @@ test('one signed transaction is pinned before submission and resumed with the sa
     f.setStatus({ confirmationStatus: 'finalized', err: null });
     assert.equal((await f.worker().reconcile(first._id)).status, 'settled');
     assert.equal(f.sent.length, 2);
+});
+
+test('escrow pays the network fee from the prize without changing the owner cut', async () => {
+    const f = fixture({ escrowPays: true });
+    const record = await f.worker().prepare(f.input);
+    const tx = Transaction.from(Buffer.from(record.wire, 'base64'));
+    assert.ok(tx.verifySignatures() && tx.feePayer.equals(f.escrow.publicKey));
+    assert.equal(tx.signatures.length, 1);
+    assert.deepEqual(tx.instructions.slice(0, -1).map(i => SystemInstruction.decodeTransfer(i).lamports), [18_395_000n, 1_600_000n]);
+    assert.equal(record.networkFeeLamports, 5000);
+    assert.equal((await f.worker().prepare(f.input)).signature, record.signature);
+});
+
+test('refunds wait for a network fee buffer and return full stakes', async () => {
+    const f = fixture({ escrowPays: true });
+    const input = { ...f.input, state: 'cancelled' };
+    assert.deepEqual(await f.worker().prepare({ ...input, reserveRefundFee: async () => false }), { status: 'refund_fee_buffer_required' });
+    const record = await f.worker().prepare({ ...input, reserveRefundFee: async fee => fee === 5000 });
+    const tx = Transaction.from(Buffer.from(record.wire, 'base64'));
+    assert.deepEqual(tx.instructions.slice(0, -1).map(i => SystemInstruction.decodeTransfer(i).lamports), [10_000_000n, 10_000_000n]);
+    assert.equal(record.networkFeeLamports, 5000);
 });
 
 test('a pinned plan cannot change; failed or uncertain expired attempts are not re-signed', async () => {

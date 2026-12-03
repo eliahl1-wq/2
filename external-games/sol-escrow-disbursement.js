@@ -8,10 +8,10 @@ const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 // For an isolated escrow integration only: supply server-owned records and a
 // dedicated payout journal. There is deliberately no HTTP or wallet wiring here.
 export function createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }) {
-    if (escrow.publicKey.equals(feePayer.publicKey)) throw new Error('Use a separate transaction fee payer.');
+    const escrowPays = escrow.publicKey.equals(feePayer.publicKey);
     const readRecord = key => journal.findOne({ _id: key }, { readConcern: { level: 'majority' } });
 
-    async function prepare({ payoutWallets, platformVault, ...input }) {
+    async function prepare({ payoutWallets, platformVault, reserveRefundFee, ...input }) {
         const plan = planClashSettlement(input);
         if (plan.status !== 'planned') return plan;
         const transfers = plan.transfers.map(transfer => {
@@ -31,14 +31,29 @@ export function createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }
         if (existing) return assertSamePlan(existing);
 
         const { blockhash, lastValidBlockHeight } = await rpc.getLatestBlockhash('finalized');
-        const tx = new Transaction({ feePayer: feePayer.publicKey, blockhash, lastValidBlockHeight });
-        for (const { to, amountLamports } of transfers) tx.add(SystemProgram.transfer({
-            fromPubkey: escrow.publicKey, toPubkey: new PublicKey(to), lamports: amountLamports,
-        }));
-        // Make otherwise identical settlements for different matches distinct on chain.
-        tx.add(new TransactionInstruction({ keys: [], programId: MEMO, data: Buffer.from(key) }));
-        tx.sign(feePayer, escrow);
-        const attempt = { planHash, transfers, blockhash, lastValidBlockHeight,
+        function compose(items) {
+            const tx = new Transaction({ feePayer: feePayer.publicKey, blockhash, lastValidBlockHeight });
+            for (const { to, amountLamports } of items) tx.add(SystemProgram.transfer({
+                fromPubkey: escrow.publicKey, toPubkey: new PublicKey(to), lamports: amountLamports,
+            }));
+            tx.add(new TransactionInstruction({ keys: [], programId: MEMO, data: Buffer.from(key) }));
+            return tx;
+        }
+        let networkFeeLamports = 0;
+        let finalTransfers = transfers;
+        if (escrowPays) {
+            const { value: fee } = await rpc.getFeeForMessage(compose(transfers).compileMessage(), 'finalized');
+            if (!Number.isSafeInteger(fee) || fee <= 0) throw new Error('Clash settlement network fee unavailable.');
+            networkFeeLamports = fee;
+            const winner = transfers.find(transfer => transfer.kind === 'winner');
+            if (winner) {
+                if (winner.amountLamports <= fee) throw new Error('Clash winner payout cannot cover the network fee.');
+                finalTransfers = transfers.map(transfer => transfer === winner ? { ...transfer, amountLamports: transfer.amountLamports - fee } : transfer);
+            } else if (!await reserveRefundFee?.(fee)) return { status: 'refund_fee_buffer_required' };
+        }
+        const tx = compose(finalTransfers);
+        tx.sign(...(escrowPays ? [escrow] : [feePayer, escrow]));
+        const attempt = { planHash, transfers: finalTransfers, networkFeeLamports, blockhash, lastValidBlockHeight,
             signature: bs58.encode(tx.signature), wire: tx.serialize().toString('base64') };
         // Only the transaction that won this durable insert may ever be sent.
         try {

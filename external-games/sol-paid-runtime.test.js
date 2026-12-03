@@ -9,7 +9,7 @@ const escrow = Keypair.generate(), feePayer = Keypair.generate(), wallet = Keypa
 const owner = Keypair.generate().publicKey;
 const userId = '1042614044b8af8451a31680';
 const env = { CLASH_ROYALE_REAL_STAKES_ENABLED: 'true', CLASH_ROYALE_ESCROW_SECRET: bs58.encode(escrow.secretKey),
-    CLASH_ROYALE_FEE_PAYER_SECRET: bs58.encode(feePayer.secretKey), OWNER_VAULT_ADDRESS: owner.toBase58() };
+    OWNER_VAULT_ADDRESS: owner.toBase58() };
 
 test('the flag alone cannot open admission and stopping admission leaves recovery configured', () => {
     assert.equal(createClashPaidRuntime({ env: { CLASH_ROYALE_REAL_STAKES_ENABLED: 'true' } }), null);
@@ -17,6 +17,8 @@ test('the flag alone cannot open admission and stopping admission leaves recover
     let price = 100;
     const defaults = createClashPaidRuntime({ env, getSolPrice: () => price });
     assert.ok(defaults.admissionEnabled);
+    assert.equal(defaults.feePayerAddress, escrow.publicKey.toBase58());
+    assert.equal(defaults.legacyFeePayerAddress, undefined);
     assert.deepEqual(defaults.tiers, [2, 5, 10]);
     assert.deepEqual(defaults.quoteTiers().map(tier => tier.stakeLamports), [20_000_000, 50_000_000, 100_000_000]);
     price = 200;
@@ -24,7 +26,6 @@ test('the flag alone cannot open admission and stopping admission leaves recover
     assert.equal(defaults.quoteTiers()[0].stakeLamports, 10_000_000);
     price = null;
     assert.deepEqual(defaults.quoteTiers()[0], { stakeUsd: 2 });
-    assert.equal(createClashPaidRuntime({ env: { ...env, CLASH_ROYALE_FEE_PAYER_SECRET: env.CLASH_ROYALE_ESCROW_SECRET } }), null);
 });
 
 test('admin wallet balances expose only public addresses, even when paid matches are disabled', async () => {
@@ -34,15 +35,19 @@ test('admin wallet balances expose only public addresses, even when paid matches
             if (pubkey.equals(escrow.publicKey)) return 25_000_000;
             throw new Error('RPC unavailable');
         } } });
-    assert.deepEqual(data, { escrow: { address: escrow.publicKey.toBase58(), balanceSol: 0.025, balanceUsd: 2.5 },
-        feePayer: { address: feePayer.publicKey.toBase58(), balanceSol: null, balanceUsd: null } });
+    assert.deepEqual(data, { escrow: { address: escrow.publicKey.toBase58(), balanceSol: 0.025, balanceUsd: 2.5 } });
     const unconfigured = await readClashWalletBalances({ env: { CLASH_ROYALE_ESCROW_SECRET: 'invalid!' }, rpc: {} });
-    assert.deepEqual(unconfigured, { escrow: null, feePayer: null });
+    assert.deepEqual(unconfigured, { escrow: null });
 });
 
-test('signed stake debits only the pinned player to escrow, with separate fees and match memo', async () => {
+test('new stakes charge the player the network fee, but transfer only the exact stake to escrow', async () => {
     const now = 1_000_000;
-    const rpc = { getBalance: async () => 40_000_000, getMinimumBalanceForRentExemption: async () => 890_880,
+    let balance = 40_000_000;
+    const rpc = { getBalance: async () => balance, getMinimumBalanceForRentExemption: async () => 890_880,
+        getFeeForMessage: async message => {
+            assert.equal(message.header.numRequiredSignatures, 1);
+            return { value: 5000 };
+        },
         getAccountInfo: async () => ({ owner: SystemProgram.programId, lamports: 890_880, data: Buffer.alloc(0) }),
         getLatestBlockhash: async () => ({ blockhash: owner.toBase58(), lastValidBlockHeight: 50 }) };
     const runtime = createClashPaidRuntime({ env, rpc, getSolPrice: () => 200, walletFor: async id => id === userId ? wallet : null });
@@ -50,11 +55,23 @@ test('signed stake debits only the pinned player to escrow, with separate fees a
     assert.equal(await runtime.hasStakeBalance(userId, 10_000_000), true);
     assert.equal(await runtime.hasStakeBalance(userId, 40_000_000), false, 'leaves rent reserve on entry wallet');
     assert.equal(await runtime.hasStakeBalance('no-wallet', 10_000_000), false);
-    const attempt = await runtime.prepareFunding({ _id: 'room', deadline: new Date(now + 600_000), quote: runtime.quoteTiers()[0] }, userId, now);
+    const match = { _id: 'room', deadline: new Date(now + 600_000), quote: runtime.quoteTiers()[0], paid: { feePayer: runtime.feePayerAddress } };
+    const attempt = await runtime.prepareFunding(match, userId, now);
     const tx = Transaction.from(Buffer.from(attempt.wire, 'base64'));
     const transfer = SystemInstruction.decodeTransfer(tx.instructions[0]);
-    assert.ok(tx.verifySignatures() && tx.feePayer.equals(feePayer.publicKey));
+    assert.ok(tx.verifySignatures() && tx.feePayer.equals(wallet.publicKey));
     assert.ok(transfer.fromPubkey.equals(wallet.publicKey) && transfer.toPubkey.equals(escrow.publicKey));
     assert.equal(transfer.lamports, 10_000_000n);
     assert.equal(tx.instructions[1].data.toString(), clashFundingMemo(attempt.intent));
+    balance = 10_000_000 + 890_880;
+    assert.equal(await runtime.hasStakeBalance(userId, 10_000_000), false);
+    assert.equal(await runtime.prepareFunding(match, userId, now), null);
+
+    balance = 40_000_000;
+    const legacy = createClashPaidRuntime({ env: { ...env, CLASH_ROYALE_FEE_PAYER_SECRET: bs58.encode(feePayer.secretKey) },
+        rpc, walletFor: async () => wallet });
+    const old = await legacy.prepareFunding({ ...match, paid: { feePayer: legacy.legacyFeePayerAddress } }, userId, now);
+    const oldTx = Transaction.from(Buffer.from(old.wire, 'base64'));
+    assert.ok(oldTx.verifySignatures() && oldTx.feePayer.equals(feePayer.publicKey));
+    assert.equal(oldTx.signatures.length, 2);
 });

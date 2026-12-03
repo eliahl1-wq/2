@@ -164,6 +164,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const paid = match.paid ? { stakeLamports: match.quote.stakeLamports, payoutLamports: match.quote.payoutLamports,
             stakeUsd: match.quote.stakeUsd,
             feeLamports: match.quote.feeLamports, status: match.paid.status, autoFund: !!match.paid.autoFund,
+            networkFeesFromPayout: match.paid.feePayer === match.paid.escrow,
             funding: Object.fromEntries(players.map(p => [p.id, match.paid.funding?.[p.id]?.state || 'unfunded'])) } : undefined;
         return { id: _id, mode: mode || TRIPLE_DRAFT, state, players: visiblePlayers, joined, ready, hostId, createdAt, deadline, opensAt, battleUntil, reason, result, attempts,
             ...(paid && { entry: 'sol', paid }),
@@ -460,7 +461,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     }
 
     function sameCustody(match) {
-        return payments && match.paid.escrow === payments.escrowAddress && match.paid.feePayer === payments.feePayerAddress
+        return payments && match.paid.escrow === payments.escrowAddress
+            && (match.paid.feePayer === payments.feePayerAddress || (payments.legacyFeePayerAddress && match.paid.feePayer === payments.legacyFeePayerAddress))
             && match.paid.vault === payments.platformVault;
     }
 
@@ -505,6 +507,24 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             await db.matches.updateOne({ _id: matchId }, { $set: { 'paid.decision': decision, 'paid.status': 'processing', 'paid.nextCheck': new Date(clock()) } }, opt);
             await auditEvent(db, opt, actor.id, 'sol_result_review', { matchId, decision, note: note.trim() });
             return { ok: true };
+        });
+    }
+
+    async function reserveEscrowRefundFee(matchId, escrow, fee) {
+        return transaction(async (db, opt) => {
+            const open = await db.matches.find({ entry: 'sol', 'paid.escrow': escrow, 'paid.closed': false },
+                { ...opt, projection: { quote: 1, 'paid.funding': 1, 'paid.refundFeeReserved': 1 } }).toArray();
+            const current = open.find(row => row._id === matchId);
+            if (!current) return false;
+            if ((current.paid.refundFeeReserved || 0) >= fee) return true;
+            // Count pending debits too: their SOL may already be visible on-chain.
+            // No new signed debits can be recorded while this transaction holds the control lock.
+            const obligations = open.reduce((sum, row) => sum + Object.values(row.paid.funding)
+                .filter(attempt => attempt.state !== 'failed').length * row.quote.stakeLamports
+                + (row._id === matchId ? fee : (row.paid.refundFeeReserved || 0)), 0);
+            if (await payments.escrowBalanceAboveRent() < obligations) return false;
+            await db.matches.updateOne({ _id: matchId, 'paid.closed': false }, { $set: { 'paid.refundFeeReserved': fee } }, opt);
+            return true;
         });
     }
 
@@ -556,10 +576,14 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
         const payingWinner = current.state === 'completed' && current.paid.decision === 'payout' && current.result.winnerId !== null;
         const state = payingWinner ? 'completed' : holds.length === 1 ? 'unfunded_refund' : 'cancelled';
-        const worker = payments.disbursement(db.journal);
+        const worker = payments.disbursement(db.journal, current.paid.feePayer);
         const record = await worker.prepare({ matchId: current._id, playerIds: current.players.map(p => p.id),
             quote: current.quote, holds, state, result: payingWinner ? { ...current.result, verifiedByBothLogs: true } : null,
+            reserveRefundFee: fee => reserveEscrowRefundFee(current._id, current.paid.escrow, fee),
             payoutWallets: new Map(attempts.map(a => [a.intent.playerId, a.intent.source])), platformVault: current.paid.vault });
+        if (record.status === 'refund_fee_buffer_required') {
+            await db.matches.updateOne(filter, { $set: { 'paid.status': 'refund_fee_buffer_required' } });
+        }
         if (!record._id) return;
         const update = await worker.reconcile(record._id);
         if (update.status === 'review') {
@@ -570,7 +594,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         await db.matches.updateOne(filter, { $set: {
             'paid.closed': true, 'paid.status': payingWinner ? 'settled' : 'refunded',
             ...(payingWinner && { 'result.settlement': { status: 'settled', recipientId: current.result.winnerId,
-                amountLamports: current.quote.payoutLamports, signature: update.signature } }),
+                amountLamports: record.transfers.find(transfer => transfer.kind === 'winner').amountLamports,
+                networkFeeLamports: record.networkFeeLamports || 0, signature: update.signature } }),
             'paid.settlementSignature': update.signature,
         } }, { writeConcern: { w: 'majority' } });
     }
