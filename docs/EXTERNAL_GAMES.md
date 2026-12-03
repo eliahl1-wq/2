@@ -56,7 +56,9 @@ The payout and platform fee are journaled and sent atomically in one transaction
 
 ## Resetting confirmed test-only history
 
-Use this maintenance command only when the owner confirms every unarchived Clash Royale match and all unresolved stakes are their own tests. The escrow address and keys stay unchanged.
+Under **Admin → Wallets → Clash Escrow → Reset Clash test history**, review the match count and amount to unlock, then confirm that the history and funds are owner tests. The one-time dashboard reset only works on the original test window, refuses to proceed if later matches are present, and does not change matchmaking settings. It archives history and unlocks only verified test SOL; it never withdraws funds. Both the frontend and backend must be deployed.
+
+The terminal fallback is for a trusted operator only, after the owner confirms every unarchived Clash Royale match and all unresolved stakes are their own tests. The escrow address and keys stay unchanged.
 
 1. Pause Clash matchmaking and deploy the updated backend so its history queries exclude archived tests.
 2. In a trusted runtime with the intended production configuration already loaded, run `node scripts/reset-clash-test-history.mjs --release-owner-test`. This is a read-only preview. Verify the match count, escrow address, release amount and review token.

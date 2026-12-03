@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { inspectOrArchive, resetPlan } from '../scripts/reset-clash-test-history.mjs';
+import { inspectOrArchive, resetPlan } from './clash-history-reset.js';
 
 const settings = { paused: true };
 const free = { _id: 'free', state: 'completed', entry: 'free' };
@@ -141,4 +141,67 @@ test('rejects uncertain funding, verified results, alternate custody or a short 
     }
     const { db, payments } = fixtures();
     assert.equal((await inspectOrArchive(db, {}, null, Date.now, { ...payments, escrowBalanceAboveRent: async () => 0 })).reviewToken, null);
+});
+
+test('dashboard can reset without changing pause state; review is bound to the admin and test window', async () => {
+    const row = { ...ownerMatch, createdAt: new Date('2026-12-03T22:00:00Z') };
+    const f = fixtures(row);
+    let used = false;
+    const collection = f.db.collection;
+    f.db.collection = name => {
+        if (name === 'external_game_control') return {
+            findOne: async () => ({ paused: false, ...(used && { adminClashTestResetAt: new Date(0) }) }),
+            updateOne: async (_query, update) => {
+                assert.deepEqual(update, { $set: { adminClashTestResetAt: new Date(0) } });
+                used = true;
+                return { modifiedCount: 1 };
+            },
+        };
+        if (name === 'external_game_matches') return {
+            ...collection(name),
+            find: () => ({ sort: () => ({ limit: () => ({
+                toArray: async () => [{ ...free, createdAt: row.createdAt }, row],
+            }) }) }),
+        };
+        return collection(name);
+    };
+    const admin = { actorId: p1, cutoff: new Date('2026-12-03T23:40:00Z') };
+    const preview = await inspectOrArchive(f.db, {}, null, Date.now, f.payments, admin);
+    assert.ok(preview.reviewToken);
+    assert.equal(f.writes.length, 0);
+    await assert.rejects(inspectOrArchive(f.db, {}, preview.reviewToken, Date.now, f.payments, { ...admin, actorId: p2 }), /token changed/);
+    const laterThanCutoff = await inspectOrArchive(f.db, {}, null, Date.now, f.payments, { ...admin, cutoff: new Date(0) });
+    assert.ok(laterThanCutoff.blockers.some(x => x.reason === 'matches_outside_confirmed_test_window'));
+    assert.equal(laterThanCutoff.reviewToken, null);
+    assert.equal(f.writes.length, 0);
+    const applied = await inspectOrArchive(f.db, {}, preview.reviewToken, () => 0, f.payments, admin);
+    assert.equal(applied.releasedLamports, amountLamports);
+    assert.equal(f.writes[2][1].id, p1);
+    const repeat = await inspectOrArchive(f.db, {}, null, Date.now, f.payments, admin);
+    assert.ok(repeat.blockers.some(x => x.reason === 'test_reset_already_run'));
+    assert.equal(repeat.reviewToken, null);
+});
+
+test('dashboard route denies non-admins and unconfirmed writes before touching the database', async () => {
+    const { createExternalGames } = await import('./service.js');
+    const registered = new Map();
+    const app = {
+        use() {},
+        get() {},
+        delete() {},
+        patch() {},
+        post(path, ...handlers) { registered.set(path, handlers.at(-1)); },
+    };
+    const service = createExternalGames({ connection: { get readyState() { throw new Error('Database should not be accessed'); } }, payments: {} });
+    service.registerRoutes(app, { authenticateToken() {}, rateLimit: () => (_req, _res, next) => next() });
+    const handle = registered.get('/api/external-games/admin/test-history/reset');
+    for (const [admin, expected] of [[false, 404], [true, 400]]) {
+        const response = {
+            sendStatus(status) { this.statusCode = status; },
+            status(status) { this.statusCode = status; return this; },
+            json(body) { this.body = body; },
+        };
+        await handle({ externalActor: { id: p1, admin }, body: { phase: 'apply', reviewToken: 'a'.repeat(64) } }, response);
+        assert.equal(response.statusCode, expected);
+    }
 });

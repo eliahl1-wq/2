@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { createClashRoyaleAdapter, externalError, normalizeTag, parseBattleRule } from './clash-royale.js';
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
 import { planClashSettlement } from './sol-settlement-plan.js';
+import { inspectOrArchive } from './clash-history-reset.js';
 
+// This one-time dashboard reset applies only to the owner's original test
+// history, not to production matches played after the owner confirmed it.
+const OWNER_TEST_HISTORY_CUTOFF = new Date('2026-12-03T23:40:00Z');
 const MIN = 60_000;
 const ROOM_SETUP_MS = 20 * MIN;
 const BATTLE_WINDOW_MS = 30 * MIN;
@@ -826,6 +830,36 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         return settlement ? null : liability;
     }
 
+    async function resetOwnerTestHistory(actor, payload) {
+        if (!actor.admin) throw blocked();
+        if (!payments) throw conflict('Clash Escrow is not configured.');
+        if (payload?.phase !== 'preview' && (payload?.phase !== 'apply' || payload.confirmation !== 'RESET OWNER CLASH TESTS'
+            || typeof payload.reviewToken !== 'string' || !/^[a-f0-9]{64}$/.test(payload.reviewToken))) {
+            throw externalError(400, 'Preview the test reset and confirm before applying it.');
+        }
+        const admin = { actorId: actor.id, cutoff: OWNER_TEST_HISTORY_CUTOFF };
+        await prepare();
+        const ownerPayments = {
+            escrowAddress: payments.escrowAddress, platformVault: payments.platformVault,
+            legacyFeePayerAddress: payments.legacyFeePayerAddress,
+            reconcileFunding: attempt => payments.reconcileFunding(attempt, false),
+            escrowBalanceAboveRent: payments.escrowBalanceAboveRent,
+            inspectSettlementAttempt: payments.inspectSettlementAttempt,
+        };
+        if (payload?.phase === 'preview') {
+            return connection.getClient().withSession(session => session.withTransaction(
+                () => inspectOrArchive(connection.db, session, null, clock, ownerPayments, admin),
+                { readPreference: 'primary', readConcern: { level: 'snapshot' } }));
+        }
+        try {
+            return await transaction((_db, { session }) =>
+                inspectOrArchive(connection.db, session, payload.reviewToken, clock, ownerPayments, admin));
+        } catch (error) {
+            if (error.summary) throw conflict('The test matches or escrow changed. Preview the reset again.');
+            throw error;
+        }
+    }
+
     async function escrowOverview() {
         if (!payments) return null;
         const db = await prepare();
@@ -851,7 +885,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             if (liability !== null) quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
         }
         const ownerProofs = await Promise.all(matches.map(match => ownerTestProof(match)));
-        return { openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
+        return { testResetAvailable: policy.enabled && !settings?.adminClashTestResetAt, openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
             reservedMatchLamports: liability, retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
             matches: matches.map((match, index) => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
                 stakeLamports: match.quote.stakeLamports,
@@ -1112,6 +1146,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             return { matches: safeMatches, queued, links, audit, paused: settings.paused, provider: provider.health(), realStakes: !!payments?.admissionEnabled, realStakesRequested: policy.realStakesRequested };
         }, { admin: true, limit: 20 });
         route('post', '/matches/:matchId/owner-test-consent', (req, actor) => consentOwnerTest(actor, req.params.matchId, req.body?.confirmation), { limit: 5 });
+        route('post', '/admin/test-history/reset', (req, actor) => resetOwnerTestHistory(actor, req.body), { admin: true, limit: 6 });
         route('post', '/admin/matches/:matchId/recover', (req, actor) => recoverEscrowMatch(actor, req.params.matchId, req.body?.action, req.body?.confirmation), { admin: true, limit: 5 });
         route('post', '/admin/matches/:matchId/settlement', (req, actor) => reviewPaidMatch(actor, req.params.matchId, req.body?.decision, req.body?.note), { admin: true, limit: 6 });
         route('post', '/admin/pause', (req, actor) => transaction(async (db, opt) => {
