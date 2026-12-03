@@ -4,6 +4,7 @@
  */
 
 import { getSurvivEconomy } from './economy.js';
+import { recordGameChat } from './game-social.js';
 import { demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
 import { directionalWarnings } from './directional-warnings.js';
 import { getArenaResetZone, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
@@ -7605,14 +7606,16 @@ export function eliminateSurvivPlayer(room, player, io, attacker = null, damageK
     });
     if (!Array.isArray(room._pendingKillFeed)) room._pendingKillFeed = [];
     const sentAt = Date.now();
-    room._pendingKillFeed.push({
+    const killEntry = {
         id: 'kill:' + player.id + ':' + sentAt + ':' + randId(),
         killer: attacker ? (attacker.username?.trim() || (attacker.isBot ? 'Bot' : 'Player')) : 'Zone',
         environmental: !attacker,
         victim: player.username?.trim() || (player.isBot ? 'Bot' : 'Player'),
         weapon: damageKind || attacker?.weapon?.type || (attacker ? 'fists' : 'zone'),
         sentAt,
-    });
+    };
+    room._pendingKillFeed.push(killEntry);
+    recordGameChat(room, 'surviv', killEntry);
     dropDeathLoot(room, player);
     const socketId = player.id;
     if (!player.disconnected) {

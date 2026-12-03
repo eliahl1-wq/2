@@ -411,7 +411,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 await db.matches.updateOne({ _id: matchId }, { $set: { friendInvites: [...invites.filter(invite => invite.by !== actor.id), { ...next, by: actor.id }] } }, opt);
             } else if (action === 'chat') {
                 const text = roomChatText(input);
-                await db.matches.updateOne({ _id: matchId }, { $push: { chat: { $each: [{ id: randomUUID(), by: actor.id, text, at: new Date(clock()) }], $slice: -40 } } }, opt);
+                await db.matches.updateOne({ _id: matchId }, { $push: { chat: { id: randomUUID(), by: actor.id, text, at: new Date(clock()) } } }, opt);
             }
             return { ok: true };
         });

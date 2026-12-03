@@ -85,7 +85,7 @@ import {
     pickSlitherSpawn,
     flushSlitherBoostReserve,
 } from './slither-engine.js';
-import { emitGameKill, emitGameSocial } from './game-social.js';
+import { emitGameKill, emitGameSocial, readGameChat } from './game-social.js';
 import {
     ALLOWED_ENTRY_FEES,
     DEFAULT_ENTRY_FEE,
@@ -274,7 +274,7 @@ const guestDemoSockets = new Set();
 const guestDemoEvents = new Set([
     'joinGame', '0', '1', '2', 'slitherInput', 'survivInput',
     'cashOutHold', 'cashOut', 'agarSpectateCam', 'slitherSpectateCam', 'survivSpectateCam',
-    'gameChatSend', 'gameEmote',
+    'gameChatSend', 'gameChatHistory', 'gameEmote',
 ]);
 if (!process.env.JWT_SECRET) {
     if (process.env.NODE_ENV === 'production') {
@@ -15094,6 +15094,25 @@ io.on('connection', (socket) => {
         return room && player ? { room, player } : null;
     };
 
+    let lastChatHistoryRead = 0;
+    socket.on('gameChatHistory', (request, reply) => {
+        if (typeof reply !== 'function') return;
+        const now = Date.now();
+        if (now - lastChatHistoryRead < 250) return reply(null);
+        lastChatHistoryRead = now;
+        const context = resolveGameSocialContext();
+        if (context && !context.player.disconnected) {
+            return reply(readGameChat(context.room, context.player.mode, request?.before));
+        }
+        const room = getArenaRoomById(socket.roomId);
+        if (!room) return reply(null);
+        const inList = entries => entries?.some(entry => entry.id === socket.id);
+        const mode = inList(room.competitiveSpectators) ? 'competitive-slither'
+            : inList(room.agarSpectators) ? 'agar'
+                : inList(room.spectators) ? (room.isSurviv ? 'surviv' : 'slither') : null;
+        return reply(mode ? readGameChat(room, mode, request?.before) : null);
+    });
+
     socket.on('gameChatSend', (payload = {}) => {
         const now = Date.now();
         if (now - socialRate.chatWindowAt > 5000) {
@@ -15108,7 +15127,7 @@ io.on('connection', (socket) => {
             : '';
         if (!message) return;
         emitGameSocial(io, context.room, context.player.mode, 'gameChatMessage', {
-            id: `${socket.id}:${now}`,
+            id: randomUUID(),
             sender: String(context.player.name || context.player.username || 'Player').slice(0, 32),
             message,
             sentAt: now,

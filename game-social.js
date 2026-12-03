@@ -1,4 +1,30 @@
+const roomHistories = new WeakMap();
+const HISTORY_PAGE_SIZE = 100;
+
+function historyFor(room, mode) {
+    let histories = roomHistories.get(room);
+    if (!histories) roomHistories.set(room, histories = new Map());
+    const key = room.isBattleRoyale ? room.variant : mode;
+    let entries = histories.get(key);
+    if (!entries) histories.set(key, entries = []);
+    return entries;
+}
+
+export function recordGameChat(room, mode, entry) {
+    historyFor(room, mode).push(entry);
+}
+
+export function readGameChat(room, mode, before) {
+    const entries = historyFor(room, mode);
+    const end = Number.isSafeInteger(before) ? Math.min(entries.length, Math.max(0, before)) : entries.length;
+    const start = Math.max(0, end - HISTORY_PAGE_SIZE);
+    return { entries: entries.slice(start, end), before: start || null };
+}
+
 export function emitGameSocial(io, room, mode, event, payload) {
+    if (event === 'gameChatMessage' || event === 'gameKillFeed') {
+        recordGameChat(room, mode, payload);
+    }
     const spectators = room.isCompetitiveSlither
         ? room.competitiveSpectators
         : room.isSurviv || mode === 'slither'

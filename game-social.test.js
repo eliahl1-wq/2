@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { emitGameKill } from './game-social.js';
+import { emitGameKill, readGameChat, recordGameChat } from './game-social.js';
 
 function captureEmissions() {
     const sent = [];
@@ -44,4 +44,20 @@ test('Slither Arena uses its own spectators and skips uncredited deaths', () => 
     emitGameKill(io, room, 'competitive-slither', killer, victim);
     assert.deepEqual(sent.map(entry => entry.id), ['snake', 'arena-viewer']);
     assert.equal(sent[0].payload.victim, 'Bot');
+});
+
+test('history pages keep older entries and isolate matches and modes', () => {
+    const room = {};
+    for (let id = 0; id < 105; id++) recordGameChat(room, 'agar', { id });
+    recordGameChat(room, 'slither', { id: 'snake' });
+
+    const latest = readGameChat(room, 'agar');
+    assert.equal(latest.entries.length, 100);
+    assert.equal(latest.entries[0].id, 5);
+    assert.equal(latest.entries.at(-1).id, 104);
+    assert.deepEqual(readGameChat(room, 'agar', latest.before), {
+        entries: Array.from({ length: 5 }, (_, id) => ({ id })), before: null,
+    });
+    assert.deepEqual(readGameChat(room, 'slither').entries, [{ id: 'snake' }]);
+    assert.deepEqual(readGameChat({}, 'agar').entries, []);
 });
