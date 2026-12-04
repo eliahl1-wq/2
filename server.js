@@ -27,6 +27,7 @@ import { sendAndConfirmEntryTransaction } from './entry-confirmation.js';
 import { createJoinWaiters, requireResumeTarget } from './join-waiters.js';
 import { visitorKey, createVisitorTracker, depositGrowthPipeline, summarizeDepositGrowth, getVisitorAnalytics } from './platform-analytics.js';
 import { buildAdminOverviewBreakdowns, overviewMoneyBandStages } from './admin-overview-breakdowns.js';
+import { adminBehaviorWindow, classifyAdminDevice, observedDeviceDaysPipeline, summarizeAdminPlayerBehavior, userStatsScopeKey } from './admin-player-insights.js';
 import * as solanaWeb3 from '@solana/web3.js';
 import {
     TOKEN_2022_PROGRAM_ID,
@@ -595,6 +596,7 @@ const SiteVisitSchema = new mongoose.Schema({
     expiresAt: { type: Date, expires: 0 },
 }, { versionKey: false });
 SiteVisitSchema.index({ day: 1, visitorKey: 1 }, { unique: true });
+SiteVisitSchema.index({ userIds: 1, day: -1 });
 const SiteVisit = mongoose.model('SiteVisit', SiteVisitSchema);
 const AnalyticsState = mongoose.model('AnalyticsState', new mongoose.Schema({ _id: String, since: Date }, { versionKey: false }));
 const trackVisitor = createVisitorTracker({ Visit: SiteVisit, State: AnalyticsState, secret: JWT_SECRET });
@@ -6682,7 +6684,8 @@ app.get('/api/admin/issues', authenticateAdmin, async (req, res) => {
         }
         const limit = Math.min(300, Math.max(1, Number.parseInt(req.query.limit, 10) || 150));
         const summaryOnly = String(req.query.summaryOnly || '') === 'true';
-        const includeRewardAlerts = !summaryOnly && (!req.query.category || String(req.query.category) === 'rewards');
+        const includeRewardAlerts = !summaryOnly && (!req.query.category || String(req.query.category) === 'rewards')
+            && (!query.severity || query.severity === 'warning');
         const rewardStatusQuery = status === 'open' ? { status: 'pending' } : {};
         const [issues, openCounts, openCategoryCounts, rewardAlerts] = await Promise.all([
             summaryOnly
@@ -7858,7 +7861,7 @@ app.get('/api/admin/dashboard/active-users', authenticateAdmin, async (req, res)
         const recentMatch = await reportedTxMatch({ createdAt: { $gte: dayAgo } });
         const recentUserIds = await Transaction.distinct('userId', recentMatch);
 
-                const uniquePresence = new Map();
+        const uniquePresence = new Map();
         for (const [k, data] of sitePresence) {
             if (Date.now() - (data.lastSeen || data) >= PRESENCE_TTL_MS) continue;
             
@@ -7866,16 +7869,19 @@ app.get('/api/admin/dashboard/active-users', authenticateAdmin, async (req, res)
             if (ip.includes(',')) ip = ip.split(',')[0].trim();
             if (ip === '::1' || ip === '::ffff:127.0.0.1') ip = '127.0.0.1';
             
-            const existing = uniquePresence.get(ip);
+            // One freshest browser per known account; guests retain the
+            // existing presence key rather than collapsing onto a shared IP.
+            const presenceScope = data.userId ? `account:${String(data.userId)}` : `browser:${k}`;
+            const existing = uniquePresence.get(presenceScope);
             const seenAt = data.lastSeen || data;
             if (!existing || seenAt > existing.lastSeen) {
-                uniquePresence.set(ip, {
+                uniquePresence.set(presenceScope, {
                     id: k,
                     ip: ip,
                     country: data.country || 'Unknown',
                     page: data.page || 'unknown',
                     gamemode: data.gamemode || 'none',
-                    userAgent: data.userAgent || 'Unknown',
+                    device: classifyAdminDevice(data.userAgent),
                     userId: data.userId || null,
                     lastSeen: seenAt
                 });
@@ -7896,7 +7902,7 @@ app.get('/api/admin/dashboard/active-users', authenticateAdmin, async (req, res)
         res.json({
             currentlyInGame: inGameUserIds.size,
             currentlyBots: botCount,
-            activeLast24h: recentUserIds.length,
+            activeLast24h: recentUserIds.filter(Boolean).length,
             inGamePlayers: inGameUsernames,
             inGameBots: botList,
             sitePresence: presenceData,
@@ -7911,7 +7917,8 @@ const ADMIN_USER_STATS_CACHE_MS = 10_000;
 const adminUserStatsCache = new Map();
 
 async function getAdminUserStats(userIds, showExcluded) {
-    const cacheKey = showExcluded ? 'all' : 'reported';
+    if (!userIds.length) return { depositMap: {}, gameSpendMap: {}, gameReturnMap: {} };
+    const cacheKey = userStatsScopeKey(userIds, showExcluded);
     const cached = adminUserStatsCache.get(cacheKey);
     if (cached && (cached.pending || Date.now() - cached.createdAt < ADMIN_USER_STATS_CACHE_MS)) {
         return cached.promise;
@@ -7963,6 +7970,11 @@ async function getAdminUserStats(userIds, showExcluded) {
 
     const cacheEntry = { createdAt: Date.now(), pending: true, promise };
     adminUserStatsCache.set(cacheKey, cacheEntry);
+    for (const [key, entry] of adminUserStatsCache) {
+        if (!entry.pending && Date.now() - entry.createdAt >= ADMIN_USER_STATS_CACHE_MS) adminUserStatsCache.delete(key);
+    }
+    while (adminUserStatsCache.size > 48) adminUserStatsCache.delete(adminUserStatsCache.keys().next().value);
+
     promise.then(() => {
         cacheEntry.pending = false;
         cacheEntry.createdAt = Date.now();
@@ -8053,6 +8065,7 @@ app.get('/api/admin/dashboard/users', authenticateAdmin, async (req, res) => {
                     lastSeen,
                     page: presence.page || 'unknown',
                     gamemode: presence.gamemode || 'none',
+                    device: classifyAdminDevice(presence.userAgent),
                 });
             }
         }
@@ -8095,6 +8108,7 @@ app.get('/api/admin/dashboard/users', authenticateAdmin, async (req, res) => {
                 createdAt,
                 activityStatus: playing ? 'playing' : online ? 'active' : 'offline',
                 lastActiveAt,
+                currentDevice: online?.device || null,
                 currentPage: online?.page || null,
                 currentGamemode: playing?.mode || (online?.gamemode !== 'none' ? online?.gamemode : null),
                 currentEntryFeeUsd: playing?.entryFeeUsd ?? null,
@@ -8712,7 +8726,8 @@ app.get('/api/admin/dashboard/users/:userId', authenticateAdmin, async (req, res
             $convert: { input: { $ifNull: [field, fallback] }, to: 'double', onError: 0, onNull: 0 },
         });
 
-        const [allTxs, joinTxs, terminalTxs, gameSpendAgg, gameReturnAgg] = await Promise.all([
+        const behaviorWindow = adminBehaviorWindow();
+        const [allTxs, joinTxs, terminalTxs, gameSpendAgg, gameReturnAgg, observedDays, recentDeposits] = await Promise.all([
             Transaction.find({ userId: uid }).sort({ createdAt: -1 }).limit(500).lean(),
             Transaction.find({ userId: uid, type: 'game', 'meta.event': { $in: ADMIN_GAME_JOIN_EVENTS } }).sort({ createdAt: -1 }).lean(),
             Transaction.find({
@@ -8737,7 +8752,14 @@ app.get('/api/admin/dashboard/users/:userId', authenticateAdmin, async (req, res
                     },
                 },
             ]),
+            SiteVisit.aggregate(observedDeviceDaysPipeline(uid, behaviorWindow)).catch(() => null),
+            Transaction.countDocuments({ userId: uid, type: 'deposit', status: 'confirmed', excludedFromReports: { $ne: true },
+                amount: { $gt: 0 }, createdAt: { $gte: behaviorWindow.from, $lte: behaviorWindow.to } }).catch(() => null),
         ]);
+        const behavior = summarizeAdminPlayerBehavior({
+            window: behaviorWindow, observedDays: observedDays || [], entries: joinTxs, deposits: recentDeposits, isFreePlay: isFreePlayTransaction,
+        });
+        if (observedDays == null) behavior.observedDays = behavior.mobileDays = behavior.desktopDays = null;
         const gameSpentUsd = Number((gameSpendAgg[0]?.total ?? 0).toFixed(2));
         const gameWonUsd = Number((gameReturnAgg[0]?.won ?? 0).toFixed(2));
         const ownerEarningsUsd = Number((gameReturnAgg[0]?.ownerFees ?? 0).toFixed(2));
@@ -9016,6 +9038,7 @@ app.get('/api/admin/dashboard/users/:userId', authenticateAdmin, async (req, res
             },
             transactions,
             gameHistory,
+            behavior,
         });
     } catch (err) {
         console.error('Admin user detail error:', err);
