@@ -98,3 +98,15 @@ test('a pinned plan cannot change; failed or uncertain expired attempts are not 
     assert.equal((await f.worker().reconcile(record._id)).status, 'review');
     assert.equal(f.sent.length, 0);
 });
+
+test('reset fence refuses to pin an unsigned queue item and never retries a held signature', async () => {
+    const f = fixture();
+    let seenKey;
+    const cancelled = await f.worker().prepare({ ...f.input, persistAttempt: async key => { seenKey = key; return null; } });
+    assert.equal(seenKey, 'clash:fixture');
+    assert.deepEqual(cancelled, { status: 'cancelled' });
+    assert.equal(f.sent.length, 0);
+    const record = await f.worker().prepare(f.input);
+    assert.equal((await f.worker().reconcile(record._id, { maySend: async () => false })).status, 'pending');
+    assert.equal(f.sent.length, 0);
+});

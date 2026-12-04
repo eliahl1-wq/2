@@ -54,6 +54,19 @@ The payout and platform fee are journaled and sent atomically in one transaction
 
 **Admin → Wallets → Clash Escrow** lists unresolved matches, confirmed stakes and on-chain activity. Verified results do not need approval. The Refund action for a match still awaiting review returns funds to the original players, never the owner. A withdrawal sends only available surplus to the configured Owner Vault, after all paid matches using that escrow are closed. It keeps rent, a 0.002 SOL refund buffer, and accounts for the current network fee. Paid matchmaking and withdrawal preparation share a database lock; new paid matches wait while the signed withdrawal is reconciled. Deploy to all backend replicas before using withdrawals. If the status is `expired_unconfirmed`, consult the Solana signature rather than assuming it succeeded or failed.
 
+## Resetting confirmed test-only history
+
+Under **Admin → Wallets → Clash Escrow → Reset Clash test history**, review the match count then confirm that the history and funds are owner tests. The dashboard reset runs once per confirmed test window, refuses to proceed if later matches are present, and does not change matchmaking settings. To reset a later owner-only test cohort, set `CLASH_ROYALE_TEST_RESET_CUTOFF` to an ISO timestamp at or after those tests and no later than the current time, only after confirming the new history is test-only. It archives history immediately without checking Solana, and blocks the test matches from creating new payouts. The escrow worker separately inspects any existing signatures without rebroadcasting or replacing them, then releases the applicable reservation when safe. Confirmed expiration requires the exact signed match transaction, finalized block height beyond its last valid height, an invalid blockhash and no record of execution. The wallet screen shows remaining test reservations only in aggregate. No funds are transferred by the reset. Both the frontend and backend must be deployed.
+
+The terminal fallback is for a trusted operator only, after the owner confirms every unarchived Clash Royale match and all unresolved stakes are their own tests. The escrow address and keys stay unchanged.
+
+1. Pause Clash matchmaking and deploy the updated backend so its history queries exclude archived tests.
+2. In a trusted runtime with the intended production configuration already loaded, run `node scripts/reset-clash-test-history.mjs --release-owner-test`. This is a read-only preview. Verify the match count, escrow address, release amount and review token.
+3. Run `node scripts/reset-clash-test-history.mjs --release-owner-test --apply REVIEW_TOKEN` with that exact token. This closes only the reviewed test reservation and archives the test match history in one database transaction. It neither signs nor sends SOL.
+4. Verify the history and stats are empty and the open count is zero in **Admin → Wallets → Clash Escrow**. The normal withdrawal still controls the amount available, destination (configured Owner Vault), fee and reserves. Resume matchmaking if appropriate.
+
+The opt-in release accepts only one unresolved test match with on-chain verified original funding, current custody, sufficient escrow balance and no outstanding signed payout or refund. An exact matching refund that Solana proves failed at finality does not block the reset; unconfirmed, unknown, or successful settlements do. Do not edit the database to bypass those checks. If no unpaid stakes remain, omit `--release-owner-test` for history-only cleanup. Match records, settlement journals, and replay-protection fingerprints are retained.
+
 ## Tests and changed areas
 
 - Backend: `external-games/clash-royale.js`, `external-games/service.js`, `external-games/external-games.test.js`, `server.js`, `.env.example`.
