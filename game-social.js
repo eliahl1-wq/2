@@ -40,17 +40,18 @@ export function emitGameSocial(io, room, mode, event, payload) {
     }
 }
 
-function playerName(player) {
-    return String(player.name ?? player.username ?? '').trim().slice(0, 32) || (player.isBot ? 'Bot' : 'Player');
+export function gameChatPlayerName(player) {
+    if (player.isBot || player.hideName) return '???';
+    return String(player.name ?? player.username ?? '').trim().slice(0, 32) || '???';
 }
 
 export function emitGameKill(io, room, mode, killer, victim) {
-    if (!killer || killer.id === victim.id) return;
+    if (!killer || killer.id === victim.id || (killer.isBot && victim.isBot)) return;
     const sentAt = Date.now();
     emitGameSocial(io, room, mode, 'gameKillFeed', {
         id: `kill:${victim.id}:${sentAt}`,
-        killer: playerName(killer),
-        victim: playerName(victim),
+        killer: gameChatPlayerName(killer),
+        victim: gameChatPlayerName(victim),
         sentAt,
     });
 }

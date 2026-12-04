@@ -43,7 +43,23 @@ test('Slither Arena uses its own spectators and skips uncredited deaths', () => 
 
     emitGameKill(io, room, 'competitive-slither', killer, victim);
     assert.deepEqual(sent.map(entry => entry.id), ['snake', 'arena-viewer']);
-    assert.equal(sent[0].payload.victim, 'Bot');
+    assert.equal(sent[0].payload.victim, '???');
+    assert.equal(sent[0].payload.killer, '???');
+});
+
+test('only player-relevant bot eliminations appear in chat, with an anonymous bot label', () => {
+    const { io, sent } = captureEmissions();
+    const human = { id: 'human', username: 'Skater', mode: 'slither' };
+    const bot = { id: 'a', username: 'Named bot', isBot: true };
+    const otherBot = { id: 'b', isBot: true };
+    const room = { players: [human, bot, otherBot] };
+    emitGameKill(io, room, 'slither', bot, otherBot);
+    assert.equal(sent.length, 0);
+    emitGameKill(io, room, 'slither', bot, human);
+    assert.equal(sent[0].payload.killer, '???');
+    assert.equal(sent[0].payload.victim, 'Skater');
+    emitGameKill(io, room, 'slither', { ...human, hideName: true }, bot);
+    assert.equal(sent.at(-1).payload.killer, '???');
 });
 
 test('history pages keep older entries and isolate matches and modes', () => {

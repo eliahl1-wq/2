@@ -85,7 +85,7 @@ import {
     pickSlitherSpawn,
     flushSlitherBoostReserve,
 } from './slither-engine.js';
-import { emitGameKill, emitGameSocial, readGameChat } from './game-social.js';
+import { emitGameKill, emitGameSocial, gameChatPlayerName, readGameChat } from './game-social.js';
 import {
     ALLOWED_ENTRY_FEES,
     DEFAULT_ENTRY_FEE,
@@ -15128,7 +15128,7 @@ io.on('connection', (socket) => {
         if (!message) return;
         emitGameSocial(io, context.room, context.player.mode, 'gameChatMessage', {
             id: randomUUID(),
-            sender: String(context.player.name || context.player.username || 'Player').slice(0, 32),
+            sender: gameChatPlayerName(context.player),
             message,
             sentAt: now,
             playerId: context.player.id,

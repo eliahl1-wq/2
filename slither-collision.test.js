@@ -402,6 +402,37 @@ test('A snake that reaches established body still dies', () => {
     assert.ok(dead.has('incoming'), 'The snake driving into established body should die');
     assert.ok(!dead.has('cutter'), 'The snake that completed the cut-off should survive');
 });
+
+test('body collisions start inside a segment chord, with no rounded gap after the neck', () => {
+    const count = 12;
+    const spacing = segmentSpacingForSegmentCount(count);
+    const bodyRadius = headRadiusForSegmentCount(count);
+    const neckEnd = Math.max(2 * spacing, bodyRadius * SLITHER.lethalBodyStartRadius);
+    const roundedGap = Math.ceil(neckEnd / spacing) * spacing - neckEnd;
+    assert.ok(roundedGap > 0.1, 'fixture exercises a fractional segment');
+    const reach = bodyCollisionThreshold(headRadiusForSegmentCount(2), bodyRadius);
+    const headX = neckEnd - reach + roundedGap / 2;
+    const attacker = { id: 'hit', angle: Math.PI / 2, segments: [{ x: headX, y: 0 }, { x: headX, y: -16 }] };
+    const body = { id: 'body', segments: Array.from({ length: count }, (_, i) => ({ x: i * spacing, y: 0 })) };
+    const snakes = [{ entity: attacker }, { entity: body }];
+    assert.equal(resolveAllSnakeCollisions(snakes).get(attacker.id), body);
+    body.spawnGraceUntil = Date.now() + 10000;
+    assert.ok(!resolveAllSnakeCollisions(snakes).has(attacker.id));
+    body.spawnGraceUntil = Date.now() - 1;
+    assert.equal(resolveAllSnakeCollisions(snakes).get(attacker.id), body);
+});
+
+test('a long curved body does not take a collision shortcut across its bend', () => {
+    const count = 181;
+    const start = Math.max(2, SLITHER.lethalBodyStartRadius * headRadiusForSegmentCount(count) / segmentSpacingForSegmentCount(count));
+    // This point would be skipped by every-other-segment collision sampling.
+    const bend = Math.floor(start) + 99 + 1;
+    const segments = Array.from({ length: count }, (_, i) => ({ x: (i - bend) * 16, y: 80 }));
+    segments[bend].y = 0;
+    const longSnake = { id: 'long', segments };
+    const attacker = { id: 'hit', angle: Math.PI / 2, segments: [{ x: 0, y: 0 }, { x: 0, y: -16 }] };
+    assert.equal(resolveAllSnakeCollisions([{ entity: longSnake }, { entity: attacker }]).get(attacker.id), longSnake);
+});
 test('Slither bots strongly prefer food over weaker prey and keep individual approach arcs', () => {
     const snake = {
         id: 'food-first-bot',

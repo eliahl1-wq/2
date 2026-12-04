@@ -1786,9 +1786,13 @@ function checkSelfCollision(_snake) {
     return false;
 }
 
-function firstLethalBodySegment(snake, radius) {
+function lethalBodyStart(snake, radius) {
     const spacing = segmentSpacingForSegmentCount(snake.segments?.length || SLITHER.spawnSegments);
-    return Math.max(2, Math.ceil((radius * SLITHER.lethalBodyStartRadius) / Math.max(1, spacing)));
+    return Math.max(2, (radius * SLITHER.lethalBodyStartRadius) / Math.max(1, spacing));
+}
+
+function firstLethalBodySegment(snake, radius) {
+    return Math.ceil(lethalBodyStart(snake, radius));
 }
 
 /** Proportional lethal core: grows with both snakes but stays inside the rendered edges. */
@@ -1812,16 +1816,27 @@ function headHitsSnakeBody(snake, headRadius, other, otherRadius) {
         y: snake._prevHeadY ?? head.y,
     };
     const segments = other.segments || [];
-    const first = firstLethalBodySegment(other, otherRadius);
+    const start = lethalBodyStart(other, otherRadius);
+    const first = Math.floor(start);
+    if (start > segments.length - 1) return false;
     const headingX = Math.cos(snake.angle ?? 0);
     const headingY = Math.sin(snake.angle ?? 0);
-    // Long snakes are sampled densely. Test short swept body chords instead of
-    // every individual point: this keeps the hitbox continuous and halves the
-    // hot collision loop without creating gaps between segments.
-    const stride = segments.length > 180 ? 2 : 1;
-    for (let i = first; i < segments.length; i += stride) {
-        const a = segments[i];
-        const b = segments[Math.min(segments.length - 1, i + stride)];
+    // Test actual neighboring segments; a shortcut across a tight bend can
+    // miss the visible outside of a long snake. Cull distant chords cheaply.
+    const reach = bodyCollisionThreshold(headRadius, otherRadius);
+    const minX = Math.min(previousHead.x, head.x) - reach;
+    const maxX = Math.max(previousHead.x, head.x) + reach;
+    const minY = Math.min(previousHead.y, head.y) - reach;
+    const maxY = Math.max(previousHead.y, head.y) + reach;
+    for (let i = first; i < segments.length; i++) {
+        const from = segments[i];
+        const b = segments[Math.min(segments.length - 1, i + 1)];
+        if ((from.x < minX && b.x < minX) || (from.x > maxX && b.x > maxX)
+            || (from.y < minY && b.y < minY) || (from.y > maxY && b.y > maxY)) continue;
+        // The lethal body starts partway along this chord. Rounding up to the
+        // next whole segment opened a gap that grew with segment spacing.
+        const t = i === first ? start - first : 0;
+        const a = t ? { x: from.x + (b.x - from.x) * t, y: from.y + (b.y - from.y) * t } : from;
         const closest = closestPointsBetweenSegments(previousHead, head, a, b);
         const dx = closest.bodyX - closest.headX;
         const dy = closest.bodyY - closest.headY;
@@ -2304,6 +2319,7 @@ function serializeSnake(snake, isYou) {
         wsep: SLITHER.segmentSepFactor * lengthSc,
         radius: SLITHER.baseRadius * sc,
         boost: !!snake.boost,
+        ...(snake.spawnGraceUntil > Date.now() ? { spawnGraceUntil: snake.spawnGraceUntil } : {}),
         cashoutHoldActive: !!snake.cashoutHoldActive,
         cashoutHoldStartedAt: snake.cashoutHoldStartedAt || 0,
         isCashingOut: !!snake.isCashingOut,
@@ -3232,6 +3248,7 @@ function serializeCompetitiveSnake(snake, isYou) {
         wsep: SLITHER.segmentSepFactor * lengthSc,
         radius: SLITHER.baseRadius * sc,
         boost: !!snake.boost,
+        ...(snake.spawnGraceUntil > Date.now() ? { spawnGraceUntil: snake.spawnGraceUntil } : {}),
         cashoutHoldActive: !!snake.cashoutHoldActive,
         cashoutHoldStartedAt: snake.cashoutHoldStartedAt || 0,
         isCashingOut: !!snake.isCashingOut,
