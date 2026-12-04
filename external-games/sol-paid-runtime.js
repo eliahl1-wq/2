@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import bs58 from 'bs58';
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemInstruction, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { clashFundingMemo, inspectClashEscrowFunding } from './sol-escrow-funding.js';
 import { createClashEscrowDisbursement } from './sol-escrow-disbursement.js';
 import { quoteClashStake } from './sol-settlement-plan.js';
@@ -124,6 +124,37 @@ export function createClashPaidRuntime({ env, rpc, walletFor, getSolPrice = () =
             if (status?.confirmationStatus !== 'finalized') return status ? 'pending' : 'unknown';
             if (status.err === null) return 'settled';
             return status.err && (typeof status.err === 'object' || typeof status.err === 'string') ? 'failed' : 'unknown';
+        },
+        async inspectArchivedSettlementExpiry(record, matchId) {
+            // Match journal only. Prove this is the stored, ordinary blockhash-
+            // based transaction, not a durable-nonce or arbitrary signature.
+            if (record?._id !== `clash:${matchId}` || !Number.isSafeInteger(record.lastValidBlockHeight)
+                || record.lastValidBlockHeight <= 0 || !record.blockhash || !record.signature || !record.wire) return 'unknown';
+            try {
+                const tx = Transaction.from(Buffer.from(record.wire, 'base64'));
+                if (!tx.signature || bs58.encode(tx.signature) !== record.signature
+                    || !tx.verifySignatures() || tx.recentBlockhash !== record.blockhash
+                    || tx.instructions.length < 2) return 'unknown';
+                const memo = tx.instructions.at(-1);
+                if (!memo.programId.equals(MEMO) || memo.data.toString() !== record._id
+                    || !tx.instructions.slice(0, -1).every(ix => ix.programId.equals(SystemProgram.programId)
+                        && SystemInstruction.decodeTransfer(ix).fromPubkey.equals(escrow.publicKey))) return 'unknown';
+
+                const height = await rpc.getBlockHeight('finalized');
+                if (!Number.isSafeInteger(height) || height <= record.lastValidBlockHeight) return 'unknown';
+                const [status, historical, validity] = await Promise.all([
+                    rpc.getSignatureStatuses([record.signature], { searchTransactionHistory: true }),
+                    rpc.getParsedTransaction(record.signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 }),
+                    rpc.isBlockhashValid(record.blockhash, { commitment: 'finalized' }),
+                ]);
+                const recent = status?.value?.[0];
+                if (recent?.confirmationStatus === 'finalized') return recent.err === null ? 'settled' : recent.err ? 'failed' : 'unknown';
+                if (recent !== null) return 'unknown';
+                if (historical?.transaction?.signatures?.[0] === record.signature && historical.meta) {
+                    return historical.meta.err === null ? 'settled' : historical.meta.err ? 'failed' : 'unknown';
+                }
+                return historical === null && validity?.value === false ? 'expired' : 'unknown';
+            } catch { return 'unknown'; }
         },
         async escrowBalanceAboveRent() {
             const [balance, reserve] = await Promise.all([rpc.getBalance(escrow.publicKey, 'finalized'), rpc.getMinimumBalanceForRentExemption(0)]);

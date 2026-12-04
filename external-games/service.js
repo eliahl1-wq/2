@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createClashRoyaleAdapter, externalError, normalizeTag, parseBattleRule } from './clash-royale.js';
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
 import { planClashSettlement } from './sol-settlement-plan.js';
-import { inspectOrArchive } from './clash-history-reset.js';
+import { dashboardResetUsed, inspectOrArchive } from './clash-history-reset.js';
 import { archivedEscrowResolution } from './archived-escrow-resolution.js';
 
 // This one-time dashboard reset applies only to the owner's original test
@@ -832,6 +832,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         return settlement ? null : liability;
     }
 
+    function ownerTestHistoryCutoff() {
+        const configured = env.CLASH_ROYALE_TEST_RESET_CUTOFF;
+        if (!configured) return OWNER_TEST_HISTORY_CUTOFF;
+        const cutoff = new Date(configured);
+        return Number.isFinite(+cutoff) && +cutoff <= clock() ? cutoff : null;
+    }
+
     async function resetOwnerTestHistory(actor, payload) {
         if (!actor.admin) throw blocked();
         if (!payments) throw conflict('Clash Escrow is not configured.');
@@ -839,7 +846,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             || typeof payload.reviewToken !== 'string' || !/^[a-f0-9]{64}$/.test(payload.reviewToken))) {
             throw externalError(400, 'Preview the test reset and confirm before applying it.');
         }
-        const admin = { actorId: actor.id, cutoff: OWNER_TEST_HISTORY_CUTOFF };
+        const cutoff = ownerTestHistoryCutoff();
+        if (!cutoff) throw conflict('The confirmed test window is invalid.');
+        const admin = { actorId: actor.id, cutoff };
         await prepare();
         if (payload?.phase === 'preview') {
             return connection.getClient().withSession(session => session.withTransaction(
@@ -861,12 +870,15 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const [settings, [totals], matches, withdrawals] = await Promise.all([
             db.control.findOne({ _id: 'control' }), db.matches.aggregate([
                 { $match: openEscrowMatches() },
-                { $project: { stake: '$quote.stakeLamports', attempts: { $objectToArray: { $ifNull: ['$paid.funding', {}] } } } },
-                { $group: { _id: null, count: { $sum: 1 }, held: { $sum: { $multiply: ['$stake', { $size: {
-                    $filter: { input: '$attempts', cond: { $eq: ['$$this.v.state', 'confirmed'] } },
-                } }] } } } },
+                { $project: { archived: { $ne: [{ $type: '$testArchivedAt' }, 'missing'] },
+                    held: { $multiply: ['$quote.stakeLamports', { $size: { $filter: {
+                        input: { $objectToArray: { $ifNull: ['$paid.funding', {}] } }, cond: { $eq: ['$$this.v.state', 'confirmed'] },
+                    } } }] } } },
+                { $group: { _id: null, count: { $sum: 1 }, held: { $sum: '$held' },
+                    archivedCount: { $sum: { $cond: ['$archived', 1, 0] } },
+                    archivedHeld: { $sum: { $cond: ['$archived', '$held', 0] } } } },
             ]).toArray(),
-            db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, testArchivedAt: 1, 'paid.status': 1, 'paid.funding': 1, 'paid.escrow': 1, 'paid.feePayer': 1, 'paid.vault': 1,
+            db.matches.find({ ...openEscrowMatches(), testArchivedAt: { $exists: false } }, { projection: { players: 1, mode: 1, state: 1, quote: 1, 'paid.status': 1, 'paid.funding': 1, 'paid.escrow': 1, 'paid.feePayer': 1, 'paid.vault': 1,
                 'paid.closed': 1, 'paid.decision': 1, 'paid.settlementSignature': 1, 'paid.ownerTestConsent': 1, result: 1, evidence: 1, fingerprint: 1 } })
                 .sort({ updatedAt: -1 }).limit(12).toArray(),
             db.journal.find({ kind: 'owner_withdrawal', escrow: payments.escrowAddress },
@@ -879,11 +891,13 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             liability = await withdrawalLiability(db);
             if (liability !== null) quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
         }
-        const ownerProofs = await Promise.all(matches.map(match => match.testArchivedAt ? null : ownerTestProof(match)));
-        return { testResetAvailable: policy.enabled && !settings?.adminClashTestResetAt, openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
+        const ownerProofs = await Promise.all(matches.map(match => ownerTestProof(match)));
+        const cutoff = ownerTestHistoryCutoff();
+        return { testResetAvailable: Boolean(policy.enabled && cutoff && !dashboardResetUsed(settings, cutoff)), openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
+            archivedPendingCount: totals?.archivedCount || 0, archivedHeldLamports: totals?.archivedHeld || 0,
             reservedMatchLamports: liability, retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
             matches: matches.map((match, index) => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
-                stakeLamports: match.quote.stakeLamports, reconcilingReset: Boolean(match.testArchivedAt),
+                stakeLamports: match.quote.stakeLamports,
                 ...escrowRecoveryOptions(match),
                 ...(ownerProofs[index] && { ownerTest: { confirmations: ownerProofs[index].consented.filter(Boolean).length } }),
                 players: match.players.map(({ id, name }) => ({ id, name, funding: match.paid.funding?.[id]?.state || 'unfunded' })) })),
@@ -933,7 +947,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             { returnDocument: 'after', sort: { 'paid.nextCheck': 1 }, writeConcern: { w: 'majority' } });
         if (!match?.testArchivedAt || !match.paid?.resetReconciliation || !sameCustody(match)) return;
         const settlement = await db.journal.findOne({ _id: `clash:${match._id}` },
-            { projection: { signature: 1 }, readConcern: { level: 'majority' } });
+            { projection: { signature: 1, blockhash: 1, lastValidBlockHeight: 1, wire: 1 }, readConcern: { level: 'majority' } });
         const resolution = await archivedEscrowResolution({ match, settlement, payments });
         if (!resolution) return;
         await transaction(async (db, opt) => {

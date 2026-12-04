@@ -7,9 +7,12 @@ export async function archivedEscrowResolution({ match, settlement, payments }) 
     if (paid.settlementSignature && signature !== paid.settlementSignature) return null;
     try {
         if (signature) {
-            const status = await payments.inspectSettlementAttempt(signature);
+            let status = await payments.inspectSettlementAttempt(signature);
+            if (status === 'unknown' && settlement?.signature === signature && payments.inspectArchivedSettlementExpiry) {
+                status = await payments.inspectArchivedSettlementExpiry(settlement, match._id);
+            }
             if (status === 'settled') return { status: 'settled_before_test_reset', signature };
-            if (status !== 'failed') return null;
+            if (!['failed', 'expired'].includes(status)) return null;
         }
         // Accept already-confirmed receipts from the server. Legacy pending
         // deposits are checked without broadcast; ambiguity keeps a reserve.

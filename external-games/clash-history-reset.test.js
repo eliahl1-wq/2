@@ -154,7 +154,7 @@ test('dashboard can reset without changing pause state; review is bound to the a
         if (name === 'external_game_control') return {
             findOne: async () => ({ paused: false, escrowWithdrawalId: 'pending-owner-withdrawal', ...(used && { adminClashTestResetAt: new Date(0) }) }),
             updateOne: async (_query, update) => {
-                assert.deepEqual(update, { $set: { adminClashTestResetAt: new Date(0) } });
+                assert.deepEqual(update, { $set: { adminClashTestResetAt: new Date(0), adminClashTestResetCutoff: new Date('2026-12-03T23:40:00Z') } });
                 used = true;
                 return { modifiedCount: 1 };
             },
@@ -232,4 +232,27 @@ test('archived escrow never resends, releases cancelled internal payouts, and re
     assert.deepEqual(await run('failed', settlement), { status: 'owner_test_reservation_released' });
     assert.deepEqual(await run('settled', settlement), { status: 'settled_before_test_reset', signature: 'journal-signature' });
     assert.equal(statusCalls, 4);
+});
+
+test('an expired archived payout releases its reservation without creating a replacement', async () => {
+    const { archivedEscrowResolution } = await import('./archived-escrow-resolution.js');
+    const match = { ...ownerMatch, paid: { ...ownerMatch.paid, resetReconciliation: true } };
+    const settlement = { signature: 'stored-signature' };
+    const payments = {
+        inspectSettlementAttempt: async () => 'unknown',
+        inspectArchivedSettlementExpiry: async (record, matchId) => {
+            assert.equal(record, settlement);
+            assert.equal(matchId, match._id);
+            return 'expired';
+        },
+    };
+    assert.deepEqual(await archivedEscrowResolution({ match, settlement, payments }), { status: 'owner_test_reservation_released' });
+});
+
+test('a later owner-confirmed cutoff enables another reset without reopening the old one', () => {
+    const settings = { paused: false, adminClashTestResetAt: new Date('2026-12-04T00:01:00Z') };
+    const row = { ...free, createdAt: new Date('2026-12-03T23:39:00Z') };
+    const old = { actorId: p1, cutoff: new Date('2026-12-03T23:40:00Z') };
+    assert.ok(resetPlan([row], settings, null, old).blockers.some(x => x.reason === 'test_reset_already_run'));
+    assert.ok(resetPlan([row], settings, null, { ...old, cutoff: new Date('2026-12-04T00:02:00Z') }).reviewToken);
 });

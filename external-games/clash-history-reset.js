@@ -6,9 +6,16 @@ const FINISHED = new Set(['completed', 'disputed', 'cancelled', 'expired']);
 const SETTLED = new Set(['settled', 'refunded', 'returned_to_owner_vault']);
 const MAX_MATCHES = 500;
 
+// Legacy reset markers were written before the cutoff was stored.
+const ORIGINAL_TEST_CUTOFF = new Date('2026-12-03T23:40:00Z');
+export function dashboardResetUsed(settings, cutoff) {
+    return Boolean(settings?.adminClashTestResetAt
+        && +(settings.adminClashTestResetCutoff ?? ORIGINAL_TEST_CUTOFF) >= +cutoff);
+}
+
 export function resetPlan(rows, settings, release = null, admin = null) {
     const blockers = [];
-    if (admin && settings?.adminClashTestResetAt) blockers.push({ reason: 'test_reset_already_run' });
+    if (admin && dashboardResetUsed(settings, admin.cutoff)) blockers.push({ reason: 'test_reset_already_run' });
     if (admin && rows.some(row => !(row.createdAt instanceof Date) || !Number.isFinite(+row.createdAt) || +row.createdAt > +admin.cutoff)) {
         blockers.push({ reason: 'matches_outside_confirmed_test_window' });
     }
@@ -102,8 +109,8 @@ export async function inspectOrArchive(db, session, token, clock = Date.now, pay
     const update = await matches.updateMany({ ...TARGET, _id: { $in: ids } }, { $set: { testArchivedAt: archivedAt } }, options);
     if (update.modifiedCount !== ids.length) throw new Error('Match set changed. Nothing was archived.');
     if (admin) {
-        const used = await control.updateOne({ _id: 'control', adminClashTestResetAt: { $exists: false } },
-            { $set: { adminClashTestResetAt: archivedAt } }, options);
+        const used = await control.updateOne({ _id: 'control', adminClashTestResetAt: settings.adminClashTestResetAt ?? null },
+            { $set: { adminClashTestResetAt: archivedAt, adminClashTestResetCutoff: admin.cutoff } }, options);
         if (used.modifiedCount !== 1) throw new Error('Match set changed. Nothing was archived.');
     }
     await db.collection('external_game_audit').insertOne({

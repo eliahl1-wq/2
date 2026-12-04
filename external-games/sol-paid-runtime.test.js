@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import bs58 from 'bs58';
-import { Keypair, SystemInstruction, SystemProgram, Transaction } from '@solana/web3.js';
+import { Keypair, PublicKey, SystemInstruction, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { createClashPaidRuntime, readClashWalletBalances } from './sol-paid-runtime.js';
 import { clashFundingMemo } from './sol-escrow-funding.js';
 
@@ -96,4 +96,35 @@ test('settlement inspection is read-only and requires finalized proof of failure
         assert.equal(await runtime.inspectSettlementAttempt(signature), expected);
     }
     assert.equal(await runtime.inspectSettlementAttempt('1'.repeat(65)), 'unknown');
+});
+
+test('archived settlement expiry requires the exact signed match and finalized proof', async () => {
+    const blockhash = Keypair.generate().publicKey.toBase58();
+    const matchId = 'expiry-fixture', _id = 'clash:' + matchId;
+    const tx = new Transaction({ recentBlockhash: blockhash, feePayer: escrow.publicKey }).add(
+        SystemProgram.transfer({ fromPubkey: escrow.publicKey, toPubkey: owner, lamports: 10_000_000 }),
+        new TransactionInstruction({ keys: [], programId: new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'), data: Buffer.from(_id) }),
+    );
+    tx.sign(escrow);
+    const signature = bs58.encode(tx.signature);
+    const record = { _id, signature, blockhash, lastValidBlockHeight: 50, wire: tx.serialize().toString('base64') };
+    let height = 50, valid = true, status = null, historical = null;
+    const runtime = createClashPaidRuntime({ env, rpc: {
+        getBlockHeight: async commitment => { assert.equal(commitment, 'finalized'); return height; },
+        getSignatureStatuses: async () => ({ value: [status] }),
+        getParsedTransaction: async () => historical,
+        isBlockhashValid: async () => ({ value: valid }),
+    } });
+    assert.equal(await runtime.inspectArchivedSettlementExpiry(record, matchId), 'unknown');
+    height = 51;
+    assert.equal(await runtime.inspectArchivedSettlementExpiry(record, matchId), 'unknown');
+    valid = false;
+    assert.equal(await runtime.inspectArchivedSettlementExpiry(record, matchId), 'expired');
+    assert.equal(await runtime.inspectArchivedSettlementExpiry({ ...record, blockhash: owner.toBase58() }, matchId), 'unknown');
+    assert.equal(await runtime.inspectArchivedSettlementExpiry({ ...record, _id: 'clash:other' }, 'other'), 'unknown');
+    status = { confirmationStatus: 'confirmed', err: null };
+    assert.equal(await runtime.inspectArchivedSettlementExpiry(record, matchId), 'unknown');
+    status = null;
+    historical = { transaction: { signatures: [signature] }, meta: { err: null } };
+    assert.equal(await runtime.inspectArchivedSettlementExpiry(record, matchId), 'settled');
 });
