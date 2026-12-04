@@ -26,6 +26,7 @@ import { createSplScanCache } from './spl-scan-cache.js';
 import { sendAndConfirmEntryTransaction } from './entry-confirmation.js';
 import { createJoinWaiters, requireResumeTarget } from './join-waiters.js';
 import { visitorKey, createVisitorTracker, depositGrowthPipeline, summarizeDepositGrowth, getVisitorAnalytics } from './platform-analytics.js';
+import { buildAdminOverviewBreakdowns, overviewMoneyBandStages } from './admin-overview-breakdowns.js';
 import * as solanaWeb3 from '@solana/web3.js';
 import {
     TOKEN_2022_PROGRAM_ID,
@@ -6869,6 +6870,11 @@ async function getAdminOverviewAnalytics(requestedDays) {
     const isPrevious = { $and: [{ $gte: ['$createdAt', previousStart] }, { $lt: ['$createdAt', rangeStart] }] };
     const isPaid = { $eq: ['$_overviewFreePlay', false] };
 
+    const depositUsdForBand = { $let: { vars: { known: numeric('$meta.amountUsd') }, in: {
+        $cond: [{ $gt: ['$$known', 0] }, '$$known', { $multiply: [numeric('$amount'), Math.max(0, Number(SOL_PRICE_USD) || 0)] }],
+    } } };
+    const modeForCashout = { $ifNull: ['$meta.mode', { $ifNull: ['$meta.gameMode', 'unknown'] }] };
+
     const depositAnalyticsMatch = await reportedTxMatch({
         ...customerScope,
         type: 'deposit',
@@ -6992,7 +6998,7 @@ async function getAdminOverviewAnalytics(requestedDays) {
                     ],
                     currentPlayers: [
                         { $match: { createdAt: { $gte: rangeStart } } },
-                        { $group: { _id: '$userId', paidGames: { $sum: { $cond: [isPaid, 1, 0] } } } },
+                        { $group: { _id: '$userId', games: { $sum: 1 }, paidGames: { $sum: { $cond: [isPaid, 1, 0] } } } },
                     ],
                     previousPlayers: [
                         { $match: { createdAt: { $gte: previousStart, $lt: rangeStart } } },
@@ -7014,6 +7020,10 @@ async function getAdminOverviewAnalytics(requestedDays) {
                             previousSol: { $sum: { $cond: [isPrevious, numeric('$amount'), 0] } },
                         },
                     }],
+                    bands: [
+                        { $match: { createdAt: { $gte: rangeStart } } },
+                        ...overviewMoneyBandStages(depositUsdForBand, [5, 10, 20], ['under5', '5to10', '10to20', '20plus']),
+                    ],
                     daily: [
                         { $match: { createdAt: { $gte: rangeStart } } },
                         { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, depositSol: { $sum: numeric('$amount') } } },
@@ -7035,6 +7045,14 @@ async function getAdminOverviewAnalytics(requestedDays) {
                             previousFeesUsd: { $sum: { $cond: [isPrevious, numeric('$meta.platformFee'), 0] } },
                         },
                     }],
+                    bands: [
+                        { $match: { createdAt: { $gte: rangeStart } } },
+                        ...overviewMoneyBandStages(numeric('$amount'), [5, 20], ['under5', '5to20', '20plus']),
+                    ],
+                    feesByMode: [
+                        { $match: { createdAt: { $gte: rangeStart } } },
+                        { $group: { _id: modeForCashout, usd: { $sum: numeric('$meta.platformFee') } } },
+                    ],
                     daily: [
                         { $match: { createdAt: { $gte: rangeStart } } },
                         {
@@ -7078,12 +7096,18 @@ async function getAdminOverviewAnalytics(requestedDays) {
     let currentOwnerSweepCount = 0;
     let previousOwnerSweepCount = 0;
     const ownerSweepDaily = new Map();
+    const sweepsBySource = new Map();
     for (const tx of ownerSweepTransactions) {
         const createdAt = new Date(tx.createdAt);
         const usd = txAmountUsd(tx);
         if (createdAt >= rangeStart) {
             currentOwnerSweepUsd += usd;
             currentOwnerSweepCount += 1;
+            const event = tx.meta?.event || 'other';
+            const source = sweepsBySource.get(event) || { event, usd: 0, count: 0 };
+            source.usd += usd;
+            source.count += 1;
+            sweepsBySource.set(event, source);
             const date = createdAt.toISOString().slice(0, 10);
             ownerSweepDaily.set(date, (ownerSweepDaily.get(date) || 0) + usd);
         } else {
@@ -7157,7 +7181,13 @@ async function getAdminOverviewAnalytics(requestedDays) {
     const previousDepositsUsd = Number(((Number(depositSummary.previousSol) || 0) * SOL_PRICE_USD).toFixed(2));
 
     return {
-        schemaVersion: 4,
+        schemaVersion: 5,
+        breakdowns: buildAdminOverviewBreakdowns({
+            newUserCount, newUsersWhoPlayed, newUsersWhoPaid, newUserIds, from: rangeStart,
+            visitorData, depositAccounts: depositGrowthData[0]?.accounts || [], currentPlayers, gameModes: gameData.modes || [],
+            depositBands: depositData.bands || [], cashoutBands: cashoutData.bands || [],
+            feesByMode: cashoutData.feesByMode || [], sweepsBySource: [...sweepsBySource.values()],
+        }),
         growth: {
             ...depositGrowth,
             visitorTrackingSince: visitorData.since,
