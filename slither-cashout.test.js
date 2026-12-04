@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { maintainDemoBots } from './demo-bots.js';
 import {
     createSegments,
     processSlitherRoom,
@@ -37,6 +38,45 @@ function tick(room, mode) {
     if (mode === 'slither') return processSlitherRoom(room, io, null);
     return processCompetitiveSlitherRoom(room, io, null, null, Date.now() + 600000);
 }
+
+for (const mode of ['slither', 'competitive-slither']) {
+    test(`${mode}: demo bots exit via cashout, never change owner profit, and their slot refills`, t => {
+        let now = 100_000;
+        t.mock.method(Date, 'now', () => now);
+        const snake = makeSnake(mode, true, { demoBotSlot: 0, dollarBalance: 115,
+            demoCashout: { targetSol: 1, nextCheck: 0, activeMs: 20000, lastTick: now } });
+        const room = { ...makeRoom(snake), isSandbox: false, isPersonalFreePlay: true, ownerBalance: 7, startTime: now };
+        const run = () => mode === 'slither' ? processSlitherRoom(room, io, null, null, 100)
+            : processCompetitiveSlitherRoom(room, io, null, null, now + 600_000, 100);
+        run();
+        assert.equal(snake.cashoutHoldActive, true);
+        assert.equal(snake.boost, false);
+        now += 3000;
+        run();
+        const bots = mode === 'slither' ? room.slitherBots : room.players;
+        assert.equal(bots.includes(snake), false);
+        assert.equal(room.slitherFood.length, 0, 'cashout does not produce a death trail');
+        assert.equal(room.ownerBalance, 7);
+        assert.equal(room.foodPoolBalance, mode === 'slither' ? 115 : 0);
+        maintainDemoBots(room, mode, bots, () => { const replacement = { isBot: true }; bots.push(replacement); return replacement; }, now);
+        assert.ok(bots.some(bot => bot.demoBotSlot === 0));
+    });
+}
+
+test('a large normal demo snake leaves a bounded trail without deleting food or losing value', () => {
+    const edge = SLITHER.worldHalf + 100;
+    const snake = makeSnake('slither', false, { balance: 150, dollarBalance: 115, boost: false,
+        x: edge, segments: createSegments(edge, 0, 150, 0) });
+    const room = { ...makeRoom(snake), isSandbox: false, isPersonalFreePlay: true };
+    const ambient = { id: 'existing-food', x: 0, y: 0, dollarValue: 1, balance: 1 };
+    room.slitherFood.push(ambient);
+    processSlitherRoom(room, io, null, null, 100);
+    assert.ok(room.slitherFood.includes(ambient));
+    const deaths = room.slitherFood.filter(f => f.deathDrop);
+    assert.equal(deaths.length, 320);
+    assert.ok(Math.abs(deaths.reduce((sum, f) => sum + f.dollarValue, 0) - 115) < 1e-8);
+    assert.ok(deaths.at(-1).x < deaths[0].x, 'loot reaches the tail');
+});
 
 for (const mode of ['slither', 'competitive-slither']) {
     for (const isBot of [false, true]) {

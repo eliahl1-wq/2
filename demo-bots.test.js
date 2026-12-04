@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { demoCompetitiveBotBalance, demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
+import { advanceDemoBotCashout, demoCashoutTargetSol, demoCompetitiveBotBalance, demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
 import { createCompetitiveSlitherAdminBot, createSlitherBot } from './slither-engine.js';
 import { createSurvivPlayer, fundSurvivEntry, maintainSurvivDemoBots, processSurvivRoom } from './surviv-engine.js';
 
@@ -57,6 +57,46 @@ test('normal balances use independent bounded rolls, not slot quotas', () => {
         assert.ok(low.segments.length < high.segments.length);
         assert.ok(low.dollarBalance < high.dollarBalance);
     }
+});
+
+test('demo cashout thresholds span different SOL bands and ignore paid or manually spawned bots', () => {
+    for (const [roll, min, max] of [[0, 0.9, 1.5], [0.5, 1.5, 2.3], [0.9, 2.3, 3.3]]) {
+        const values = [roll, 0.8];
+        const target = demoCashoutTargetSol(() => values.shift());
+        assert.ok(target > min && target < max);
+    }
+    const options = { mode: 'agar', solPriceUsd: 100, isUnsafe: () => assert.fail('unchecked bot consulted threat model') };
+    const room = { isPersonalFreePlay: true };
+    assert.equal(advanceDemoBotCashout({}, { isBot: true, demoBotSlot: 0 }, options), false);
+    assert.equal(advanceDemoBotCashout(room, { isBot: true, demoBotSlot: 0, adminSpawned: true }, options), false);
+    assert.equal(advanceDemoBotCashout(room, { isBot: true }, options), false);
+});
+
+test('a demo bot needs enough SOL, staggers starts, cancels for danger and pauses when the room sleeps', () => {
+    const room = { isPersonalFreePlay: true };
+    const first = { isBot: true, demoBotSlot: 0, dollarBalance: 80 };
+    const second = { isBot: true, demoBotSlot: 1, dollarBalance: 100 };
+    let unsafe = false;
+    const act = (bot, now) => advanceDemoBotCashout(room, bot, { mode: 'agar', solPriceUsd: 100, now, isUnsafe: () => unsafe, rng: () => 0 });
+    for (let now = 0; now <= 8000; now += 1000) act(first, now);
+    assert.equal(first.cashoutHoldActive, undefined);
+    first.dollarBalance = 100;
+    act(first, 8500);
+    assert.equal(first.cashOutEndTime, 11_500);
+
+    act(second, 8500);
+    Object.assign(second.demoCashout, { nextCheck: 8500 });
+    act(second, 8500);
+    assert.equal(second.cashoutHoldActive, undefined, 'a room does not start simultaneous holds');
+    unsafe = true;
+    act(first, 9000);
+    assert.equal(first.isCashingOut, false);
+    unsafe = false;
+    act(second, 10_000);
+    assert.equal(second.cashOutEndTime, 13_000);
+    assert.equal(act(second, 30_000), false, 'a sleeping room did not finish the hold');
+    assert.equal(second.cashOutEndTime, 33_000);
+    assert.equal(act(second, 33_000), true);
 });
 
 test('competitive independently rolls 60/20/20 without changing snake size', () => {

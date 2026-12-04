@@ -14,6 +14,8 @@ import {
     getFreeTicketBotTarget,
 } from './free-ticket-bots.js';
 import { getFundedBotSpawnCount } from './funded-bots.js';
+import { advanceDemoBotCashout, DEMO_AMBIENT_FOOD_MULTIPLIER, isManagedDemoBot, usesDemoBots } from './demo-bots.js';
+import { ageDemoDeathFood, demoDeathPelletCount, demoDropExpiry } from './demo-food.js';
 
 export const SLITHER = {
     // A 2400-radius circle is approximately half the playable area of the old
@@ -105,8 +107,11 @@ function slitherFoodDollarValue(f) {
     return Math.max(0, Number(f.balance) || 0);
 }
 
+const isAmbientSlitherFood = f => !f.golden && !f.deathDrop && !f.adminSpawned;
+
 function getSlitherFoodValue(room) {
-    return room.slitherFood.reduce((sum, f) => sum + slitherFoodDollarValue(f), 0);
+    const demo = usesDemoBots(room);
+    return room.slitherFood.reduce((sum, f) => sum + (demo && f.deathDrop ? 0 : slitherFoodDollarValue(f)), 0);
 }
 
 function clearSlitherFood(room) {
@@ -117,8 +122,8 @@ function clearSlitherFood(room) {
 }
 
 export function trimSlitherFood(room, targetCount) {
-    const protectedFood = room.slitherFood.filter(f => f.golden || f.deathDrop || f.adminSpawned);
-    let normal = room.slitherFood.filter(f => !f.golden && !f.deathDrop && !f.adminSpawned);
+    const protectedFood = room.slitherFood.filter(f => !isAmbientSlitherFood(f));
+    const normal = room.slitherFood.filter(isAmbientSlitherFood);
 
     // Remove farthest pellets first so visible/nearby food stays stable
     const heads = [];
@@ -151,15 +156,27 @@ export function trimSlitherFood(room, targetCount) {
 }
 
 /** Trim only pool-spawned pellets when total count is high — never removes deathDrop or golden loot. */
-export function enforceSlitherFoodCap(room, maxTotal = MAX_SLITHER_FOOD_TOTAL) {
+export function enforceSlitherFoodCap(room, maxTotal = slitherFoodCap(room)) {
     if (!room.slitherFood?.length || room.slitherFood.length <= maxTotal) return;
 
-    const protectedCount = room.slitherFood.filter(f => f.golden || f.deathDrop || f.adminSpawned).length;
+    const demo = usesDemoBots(room);
+    const protectedCount = room.slitherFood.filter(f => !isAmbientSlitherFood(f) && !(demo && f.deathDrop)).length;
     const maxNormal = Math.max(0, maxTotal - protectedCount);
-    const normalCount = room.slitherFood.filter(f => !f.golden && !f.deathDrop && !f.adminSpawned).length;
+    const normalCount = room.slitherFood.filter(isAmbientSlitherFood).length;
     if (normalCount > maxNormal) {
         trimSlitherFood(room, maxNormal);
     }
+}
+
+function slitherFoodCap(room) {
+    return usesDemoBots(room) ? Math.ceil(MAX_SLITHER_FOOD_TOTAL * DEMO_AMBIENT_FOOD_MULTIPLIER) : MAX_SLITHER_FOOD_TOTAL;
+}
+
+function unsafeDemoSnakeCashout(snake, snakes, radius) {
+    const head = snake.segments[0];
+    if (!head || Math.hypot(head.x, head.y) + headRadiusForSnake(snake) + 115 >= radius) return true;
+    return snakes.some(({ entity: other }) => other !== snake && other.segments?.[0]
+        && dist(head.x, head.y, other.segments[0].x, other.segments[0].y) < 125);
 }
 
 function randId() {
@@ -1987,7 +2004,7 @@ function serializeVisibleSlitherFood(f, radius = SLITHER.foodRadius) {
 }
 
 /** Spatial query for network culling — avoids scanning all pellets per player. */
-function collectSlitherFoodInView(food, foodGrid, hx, hy, range, maxCount, radius = SLITHER.foodRadius) {
+export function collectSlitherFoodInView(food, foodGrid, hx, hy, range, maxCount, radius = SLITHER.foodRadius, deathDropBudget = 0) {
     const inRange = [];
     if (foodGrid) {
         const minCx = Math.floor((hx - range) / SLITHER_FOOD_CELL);
@@ -2016,16 +2033,18 @@ function collectSlitherFoodInView(food, foodGrid, hx, hy, range, maxCount, radiu
         }
     }
 
-    if (inRange.length <= maxCount) {
-        return inRange.map(f => serializeVisibleSlitherFood(f, radius));
-    }
-    inRange.sort((a, b) => {
+    const nearestFirst = (a, b) => {
         const da = (a.x - hx) ** 2 + (a.y - hy) ** 2;
         const db = (b.x - hx) ** 2 + (b.y - hy) ** 2;
         return da - db;
-    });
-    inRange.length = maxCount;
-    return inRange.map(f => serializeVisibleSlitherFood(f, radius));
+    };
+    const limit = (items, count) => items.length <= count ? items : items.sort(nearestFirst).slice(0, count);
+    // Even in a very dense viewport, new death trails don't evict the
+    // ambient pellets already being sent to the client.
+    const visible = deathDropBudget
+        ? limit(inRange.filter(f => !f.deathDrop), maxCount).concat(limit(inRange.filter(f => f.deathDrop), deathDropBudget))
+        : limit(inRange, maxCount);
+    return visible.map(f => serializeVisibleSlitherFood(f, radius));
 }
 
 function checkFoodCollisions(snake, room, foodGrid = null) {
@@ -2080,14 +2099,13 @@ function dropSnakeAsFood(room, snake) {
     const segs = snake.segments;
     if (mass <= 1e-9 || !segs?.length) return;
 
-    const eco = getEconomy(room.entryFeeUsd ?? DEFAULT_ENTRY_FEE);
-    const blob = eco.foodBlobValue;
-    const pelletCount = Math.max(1, segs.length); // One pellet per segment for exact shape
+    const demo = usesDemoBots(room);
+    const pelletCount = demo ? demoDeathPelletCount(room.slitherFood, segs.length) : segs.length;
     const massEach = mass / pelletCount;
     const dollarEach = dollars / pelletCount;
 
     for (let i = 0; i < pelletCount; i++) {
-        const seg = segs[i];
+        const seg = segs[demo ? Math.round(i * (segs.length - 1) / Math.max(1, pelletCount - 1)) : i];
         const jitter = 4; // Very small jitter to retain snake shape
         room.slitherFood.push({
             id: randId(),
@@ -2099,6 +2117,7 @@ function dropSnakeAsFood(room, snake) {
             tint: slitherDropTint(snake.color, i / Math.max(1, pelletCount - 1), i),
             radius: SLITHER.foodRadius + 0.5,
             deathDrop: true,
+            ...(demo && { demoDropExpiresAt: demoDropExpiry(room) }),
         });
     }
 }
@@ -2289,22 +2308,24 @@ export function syncSlitherFood(room, foodBlobValue, budget, humansInArena, dens
     if (now - room._lastSlitherFoodSync < SLITHER_FOOD_SYNC_INTERVAL_MS) return;
     room._lastSlitherFoodSync = now;
 
-    const densityScale = slitherFoodDensityScale();
+    const demo = usesDemoBots(room);
+    const densityScale = slitherFoodDensityScale() * (demo ? DEMO_AMBIENT_FOOD_MULTIPLIER : 1);
     let goldenValueOnMap = 0;
     let normalCount = 0;
+    let protectedCount = 0;
     for (const f of room.slitherFood) {
         if (f.golden) goldenValueOnMap += slitherFoodDollarValue(f);
-        else if (!f.deathDrop) normalCount++;
+        if (demo ? isAmbientSlitherFood(f) : !f.golden && !f.deathDrop) normalCount++;
+        else if (!demo || !f.deathDrop) protectedCount++;
     }
     const extraTarget = Math.max(0, room.adminFoodExtraTargets?.slither || 0);
     const foodValueTarget = Math.max(0, Math.min(humansInArena * densityPerHuman * densityScale
         + extraTarget * foodBlobValue, budget) - goldenValueOnMap);
     const rawTargetFoodCount = Math.floor(foodValueTarget / foodBlobValue);
-    const maxFoodTotal = room.isTournament ? TOURNAMENT_SLITHER_FOOD_TOTAL : MAX_SLITHER_FOOD_TOTAL;
-    const protectedFoodCount = room.slitherFood.length - normalCount;
+    const maxFoodTotal = room.isTournament ? TOURNAMENT_SLITHER_FOOD_TOTAL : slitherFoodCap(room);
     const targetFoodCount = cappedAmbientFoodTarget(
         rawTargetFoodCount,
-        protectedFoodCount,
+        protectedCount,
         maxFoodTotal,
     );
 
@@ -2330,8 +2351,10 @@ export function syncSlitherFood(room, foodBlobValue, budget, humansInArena, dens
 /**
  * Run one slither physics tick. Returns leaderboard entries for slither mode.
  */
-export function processSlitherRoom(room, io, User, Transaction = null) {
+export function processSlitherRoom(room, io, User, Transaction = null, solPriceUsd = 0) {
     const isBR = room.isBattleRoyale === true;
+    const demo = usesDemoBots(room);
+    if (demo) ageDemoDeathFood(room, Date.now(), true);
     const resetZone = !isBR && !room.isSandbox && !room.isTournament && Number.isFinite(room.resetAt)
         ? getArenaResetZone(room.resetAt, Date.now(), { radius: SLITHER.worldHalf }) : null;
     const slitherHumans = room.players.filter(p => !p.disconnected && p.mode === 'slither');
@@ -2406,7 +2429,12 @@ export function processSlitherRoom(room, io, User, Transaction = null) {
             if (!isBR && !room.isSandbox) {
                 const botMax = getEconomy(room.entryFeeUsd ?? DEFAULT_ENTRY_FEE).botMaxBalance;
                 const botWealth = snake.dollarBalance ?? snake.balance;
-                if (botWealth > botMax && !snake.adminSpawned) {
+                if (demo && advanceDemoBotCashout(room, snake, { mode: 'slither', solPriceUsd,
+                    isUnsafe: () => unsafeDemoSnakeCashout(snake, allSnakes, resetZone?.radius ?? SLITHER.worldHalf) })) {
+                    toRemove.push({ snake, isHuman, killer: null, returnToPool: true });
+                    continue;
+                }
+                if (!isManagedDemoBot(room, snake) && botWealth > botMax && !snake.adminSpawned) {
                     toRemove.push({ snake, isHuman, killer: null, returnToPool: room.isPersonalFreePlay === true, botRemovedForProfit: !room.isPersonalFreePlay });
                     continue;
                 }
@@ -2549,7 +2577,9 @@ export function processSlitherRoom(room, io, User, Transaction = null) {
         .sort((a, b) => parseFloat(b.balance) - parseFloat(a.balance))
         .slice(0, 10);
 
-    enforceSlitherFoodCap(room);
+    // Demo caps apply during the ambient refill; death pellets never cause
+    // a trim or extra full-map pass immediately after a collision.
+    if (!demo) enforceSlitherFoodCap(room);
 
     return slitherLeaderboard;
 }
@@ -2665,6 +2695,8 @@ export function broadcastSlitherState(room, io, slitherLeaderboard, meta) {
                 head.y,
                 foodRange,
                 MAX_VISIBLE_FOOD,
+                SLITHER.foodRadius,
+                usesDemoBots(room) ? 320 : 0,
             );
             if (!r.isSpectator) {
                 if (!room._lastSlitherFoodByPlayer) room._lastSlitherFoodByPlayer = {};
@@ -3020,12 +3052,14 @@ function dropCompetitiveSnakeAsFood(room, snake) {
 
     const blob = getCompetitiveEconomy(room.entryFeeUsd).massPerPellet;
     const maxPellets = Math.min(segs.length * 4, 150, Math.max(segs.length, Math.floor(mass / blob)));
-    const pelletCount = Math.max(1, maxPellets);
+    const demo = usesDemoBots(room);
+    const pelletCount = demo ? demoDeathPelletCount(room.slitherFood, maxPellets) : Math.max(1, maxPellets);
     const massEach = mass / pelletCount;
     const dollarEach = dollars / pelletCount;
 
     for (let i = 0; i < pelletCount; i++) {
-        const seg = segs[i % segs.length];
+        const sample = demo && pelletCount < segs.length ? Math.round(i * (segs.length - 1) / Math.max(1, pelletCount - 1)) : i % segs.length;
+        const seg = segs[sample];
         const jitter = 14;
         room.slitherFood.push({
             id: randId(),
@@ -3037,6 +3071,7 @@ function dropCompetitiveSnakeAsFood(room, snake) {
             tint: slitherDropTint(snake.color, (i % segs.length) / Math.max(1, segs.length - 1), i),
             deathDrop: true,
             competitiveDeathDrop: true,
+            ...(demo && { demoDropExpiresAt: demoDropExpiry(room) }),
             radius: COMPETITIVE_SLITHER.deathFoodRadius,
         });
     }
@@ -3126,8 +3161,9 @@ export function syncCompetitiveSlitherFood(room, playerCount) {
     if (now - room._lastCompetitiveFoodSync < SLITHER_FOOD_SYNC_INTERVAL_MS) return;
     room._lastCompetitiveFoodSync = now;
 
-    const densityScale = competitiveFoodDensityScale();
-    const target = Math.min(5000, Math.max(80, Math.floor(playerCount * COMPETITIVE_SLITHER.foodDensityPerHuman * densityScale * 2))
+    const scale = usesDemoBots(room) ? DEMO_AMBIENT_FOOD_MULTIPLIER : 1;
+    const densityScale = competitiveFoodDensityScale() * scale;
+    const target = Math.min(Math.ceil(5000 * scale), Math.max(80, Math.floor(playerCount * COMPETITIVE_SLITHER.foodDensityPerHuman * densityScale * 2))
         + Math.max(0, room.adminFoodExtraTargets?.['competitive-slither'] || 0));
     const normalCount = room.slitherFood.filter(f => !f.competitiveDeathDrop).length;
 
@@ -3197,7 +3233,9 @@ function serializeCompetitiveSnake(snake, isYou) {
     };
 }
 
-export function processCompetitiveSlitherRoom(room, io, User, Transaction, resetTime) {
+export function processCompetitiveSlitherRoom(room, io, User, Transaction, resetTime, solPriceUsd = 0) {
+    const demo = usesDemoBots(room);
+    if (demo) ageDemoDeathFood(room, Date.now(), false);
     const effectiveRadius = getCompetitiveEffectiveRadius(resetTime);
     const allSnakes = getCompetitiveSnakes(room);
     const toRemove = [];
@@ -3208,6 +3246,11 @@ export function processCompetitiveSlitherRoom(room, io, User, Transaction, reset
 
     for (const { entity: snake } of allSnakes) {
         if (snake.isBot) {
+            if (demo && advanceDemoBotCashout(room, snake, { mode: 'competitive-slither', solPriceUsd,
+                isUnsafe: () => unsafeDemoSnakeCashout(snake, allSnakes, effectiveRadius) })) {
+                toRemove.push({ snake, demoCashout: true });
+                continue;
+            }
             runCompetitiveSlitherBotAI(
                 snake,
                 allSnakes,
@@ -3237,7 +3280,13 @@ export function processCompetitiveSlitherRoom(room, io, User, Transaction, reset
         }
     }
 
-    for (const { snake, killer } of toRemove) {
+    for (const { snake, killer, demoCashout } of toRemove) {
+        if (demoCashout) {
+            // Competitive growth pellets carry no cash value. A cashout leaves
+            // no death trail or owner profit; the demo spawner fills the slot.
+            room.players = room.players.filter(player => player !== snake);
+            continue;
+        }
         const respawnAdminBot = false; // Disable infinite automatic respawning of admin-spawned bots
         eliminateCompetitiveSnake(room, snake, killer, io, User, Transaction);
         if (respawnAdminBot) {
@@ -3257,6 +3306,7 @@ export function processCompetitiveSlitherRoom(room, io, User, Transaction, reset
 }
 
 export function broadcastCompetitiveSlitherState(room, io, leaderboard, meta) {
+    const demo = usesDemoBots(room);
     const allSnakes = getCompetitiveSnakes(room);
     const range = SLITHER.viewRange * 0.65;
     const foodRange = range + SLITHER_FOOD_VIEW_EXTRA * 0.65;
@@ -3278,10 +3328,11 @@ export function broadcastCompetitiveSlitherState(room, io, leaderboard, meta) {
     const needsCompFoodRefresh = sendFoodThisTick
         || compPlayers.some(p => !room._lastCompFoodByPlayer?.[p.id])
         || compSpecs.some(s => !room._lastCompFoodByPlayer?.[s.id]);
-    const compFoodGrid = needsCompFoodRefresh && room.slitherFood.length > 80
+    const compFoodGrid = !demo && needsCompFoodRefresh && room.slitherFood.length > 80
         ? buildSlitherFoodGrid(room.slitherFood, room._sharedCompFoodGrid)
         : null;
     if (compFoodGrid) room._sharedCompFoodGrid = compFoodGrid;
+    let demoFoodSnapshot;
 
     const emitTickToViewer = (viewer) => {
         const { socketId, viewX, viewY, youId, dollarBalance, spectating } = viewer;
@@ -3310,7 +3361,8 @@ export function broadcastCompetitiveSlitherState(room, io, leaderboard, meta) {
         const refreshFood = sendFoodThisTick
             || !room._lastCompFoodByPlayer?.[socketId];
         if (refreshFood) {
-            visibleFood = room.slitherFood.map(f => serializeVisibleSlitherFood(f, COMPETITIVE_SLITHER.foodRadius));
+            const serializeFood = () => room.slitherFood.map(f => serializeVisibleSlitherFood(f, COMPETITIVE_SLITHER.foodRadius));
+            visibleFood = demo ? (demoFoodSnapshot ??= serializeFood()) : serializeFood();
             if (!room._lastCompFoodByPlayer) room._lastCompFoodByPlayer = {};
             room._lastCompFoodByPlayer[socketId] = visibleFood;
         }

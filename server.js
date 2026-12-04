@@ -1,4 +1,5 @@
 import express from 'express';
+import { cashoutBreakdown } from './cashout-breakdown.js';
 import { createExternalGames } from './external-games/service.js';
 import { createClashPaidRuntime, readClashEscrowAddress, readClashWalletBalances } from './external-games/sol-paid-runtime.js';
 import { describeWalletMovement } from './admin-wallet-activity.js';
@@ -51,7 +52,8 @@ import { createTokenLaunchService } from './token-launch-service.js';
 import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
 import { PUBLIC_FREE_PLAY_ROOM_OWNER, getPublicFreePlayEntryFee } from './public-free-mode.js';
 import { createGuestDemoAuth, guestDemoJoinMode, isGuestDemoRoom } from './guest-demo.js';
-import { demoCompetitiveBotBalance, demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
+import { advanceDemoBotCashout, DEMO_AMBIENT_FOOD_MULTIPLIER, demoCompetitiveBotBalance, demoNormalBotProfile,
+    isManagedDemoBot, maintainDemoBots, usesDemoBots } from './demo-bots.js';
 import { REPORTED_TRANSACTION_MATCH, isFreePlayTransaction } from './reporting-filters.js';
 import {
     RELEASE_PHASES,
@@ -1789,7 +1791,7 @@ async function completeZeroValueCashout({ user, player, room, logMeta, context, 
     await persistCashoutPlaytime(user, player, context);
     detachPlayer();
     commitReservation?.();
-    emitCashoutSuccess(player, player.id, user._id, { amount: 0, signature: 'no_transfer_required' });
+    emitCashoutSuccess(player, player.id, user._id, { amount: 0, signature: 'no_transfer_required', breakdown: cashoutBreakdown({ ...logMeta, payoutLamports: 0 }) });
     return { playerPayout: 0, platformFee: 0, signature: 'no_transfer_required' };
 }
 
@@ -1798,6 +1800,7 @@ async function emitPersistedCashoutResult(record, payload) {
     if (!room) return;
     io.to(room).emit('cashOutSuccess', {
         ...payload,
+        breakdown: cashoutBreakdown(record.meta),
         gameSessionId: record.meta?.gameSessionId || null,
         mode: record.meta?.mode || null,
     });
@@ -2231,7 +2234,8 @@ function arenaCashoutUsd(player) {
 // A guest finishes a practice round only; no account/wallet/ledger/settlement calls.
 function finishGuestDemo(room, player) {
     if (!player[guestDemoIdentity] || !isGuestDemoRoom(room)) return;
-    const amount = Math.max(0, Number(player.dollarBalance) || 0) * (1 - NORMAL_CASHOUT_FEE_PCT);
+    const cashoutFeeBps = Math.round(NORMAL_CASHOUT_FEE_PCT * 10_000);
+    const money = calculateCashoutMoney(Math.max(0, Number(player.dollarBalance) || 0), cashoutFeeBps);
     if (!room.isCompetitiveSlither && !room.isSurviv) {
         if (player.mode === 'slither') flushSlitherBoostReserve(room, player);
         if (!room.isResetting && !player.disconnected) keepArenaCashoutSpectator(room, player);
@@ -2239,7 +2243,8 @@ function finishGuestDemo(room, player) {
     if (player.removeTimeout) clearTimeout(player.removeTimeout);
     room.players = room.players.filter(candidate => candidate !== player);
     if (!player.disconnected) io.to(player.id).emit('cashOutSuccess', {
-        amount,
+        amount: money.playerPayoutUsd,
+        breakdown: cashoutBreakdown({ ...money, cashoutFeeBps, solPriceUsd: SOL_PRICE_USD }),
         gameSessionId: player.gameSessionId,
         mode: player.mode,
     });
@@ -2448,7 +2453,7 @@ async function executeCompetitiveCashoutUnlocked(player, room, reason = 'Arena C
             excludedFromReports: !!player.personalFreePlay,
             status: 'confirmed',
         });
-        emitCashoutSuccess(player, playerId, mongoId, { amount: playerPayout, signature: 'simulated' });
+        emitCashoutSuccess(player, playerId, mongoId, { amount: playerPayout, signature: 'simulated', breakdown: cashoutBreakdown({ ...logMeta, solPriceUsd: SOL_PRICE_USD }) });
         return { playerPayout, platformFee, signature: 'simulated' };
     }
 
@@ -2628,7 +2633,7 @@ async function executeSurvivCashoutUnlocked(player, room, reason = 'Arena Cashou
             excludedFromReports: !!player.personalFreePlay,
             status: 'confirmed',
         });
-        emitCashoutSuccess(player, playerId, mongoId, { amount: playerPayout, signature: 'simulated' });
+        emitCashoutSuccess(player, playerId, mongoId, { amount: playerPayout, signature: 'simulated', breakdown: cashoutBreakdown({ ...logMeta, solPriceUsd: SOL_PRICE_USD }) });
         return { playerPayout, platformFee, signature: 'simulated' };
     }
 
@@ -2746,7 +2751,8 @@ async function executeArenaCashout(player, room, reason = 'Arena Cashout') {
 async function executeArenaCashoutUnlocked(player, room, reason = 'Arena Cashout') {
     if (player?.mode === 'slither') flushSlitherBoostReserve(room, player);
     const requestedDollarBalance = arenaCashoutUsd(player);
-    const dollarBalance = reserveArenaCashout(room, player, requestedDollarBalance);
+    const isolatedDemo = player.personalFreePlay && room.isPersonalFreePlay && !player.isFreeTicketPlay;
+    const dollarBalance = isolatedDemo ? requestedDollarBalance : reserveArenaCashout(room, player, requestedDollarBalance);
     const entryFeeUsd = room.entryFeeUsd ?? player.entryFeeUsd ?? DEFAULT_ENTRY_FEE;
     const { cashoutFeePct } = getEconomy(entryFeeUsd);
     const cashoutFeeBps = Math.round(cashoutFeePct * 10_000);
@@ -2815,7 +2821,7 @@ async function executeArenaCashoutUnlocked(player, room, reason = 'Arena Cashout
             status: 'confirmed',
         });
         const signature = user.rewardsDisabled ? 'sponsored_blocked' : 'sponsored_locked';
-        emitCashoutSuccess(player, playerId, mongoId, { amount: creditedPayout, signature });
+        emitCashoutSuccess(player, playerId, mongoId, { amount: creditedPayout, signature, breakdown: cashoutBreakdown(logMeta) });
         commitArenaCashoutReservation(room, player);
         return { playerPayout: creditedPayout, platformFee, signature };
     }
@@ -2835,7 +2841,7 @@ async function executeArenaCashoutUnlocked(player, room, reason = 'Arena Cashout
             excludedFromReports: !!player.personalFreePlay,
             status: 'confirmed',
         });
-        emitCashoutSuccess(player, playerId, mongoId, { amount: playerPayout, signature: 'simulated' });
+        emitCashoutSuccess(player, playerId, mongoId, { amount: playerPayout, signature: 'simulated', breakdown: cashoutBreakdown({ ...logMeta, solPriceUsd: SOL_PRICE_USD }) });
         commitArenaCashoutReservation(room, player);
         return { playerPayout, platformFee, signature: 'simulated' };
     }
@@ -15308,6 +15314,7 @@ function processCompetitiveSlitherTick() {
             User,
             Transaction,
             resetTime,
+            SOL_PRICE_USD,
         );
         broadcastCompetitiveSlitherState(room, io, lb, {
             resetTime,
@@ -15588,14 +15595,15 @@ function processRoom(room) {
         const foodBudgets = getModeFoodBudgets(room, agarHumans, slitherHumans);
 
         const pelletValue = foodBlobValueForRoom(room);
-        const agarFoodTarget = Math.min(agarInArena * foodDensityForRoom(room)
+        const demoFoodScale = demo ? DEMO_AMBIENT_FOOD_MULTIPLIER : 1;
+        const agarFoodTarget = Math.min(agarInArena * foodDensityForRoom(room) * demoFoodScale
             + (room.adminFoodExtraTargets?.agar || 0) * pelletValue, foodBudgets.agar);
         const rawAgarTargetFoodCount = Math.floor(agarFoodTarget / pelletValue);
         const protectedAgarFoodCount = room.food.filter(food => food.golden).length;
         const agarTargetFoodCount = cappedAmbientFoodTarget(
             rawAgarTargetFoodCount,
             protectedAgarFoodCount,
-            NORMAL_AGAR_MAX_FOOD,
+            Math.ceil(NORMAL_AGAR_MAX_FOOD * demoFoodScale),
         );
         if (agarAwake && agarInArena <= 0) {
             if ((room.agarSpectators?.length || 0) === 0) clearAgarFood(room);
@@ -15621,13 +15629,14 @@ function processRoom(room) {
         if (room.viruses.length < c.virusCount) addViruses(room, c.virusCount - room.viruses.length);
     }
 
-    const allUsers = agarAwake ? [
+    let allUsers = agarAwake ? [
         ...room.players.filter(p => p.mode !== 'slither' && !p.disconnected && !p.cashoutSettling),
         ...room.bots,
     ] : [];
     if (agarAwake) rebuildQuadTree(room, allUsers);
     const userMap = new Map();
     allUsers.forEach(u => userMap.set(u.id, u));
+    let demoBotCashedOut = false;
 
     allUsers.forEach(player => {
         try {
@@ -15639,6 +15648,7 @@ function processRoom(room) {
         const dollarStart = player.isBot
             ? (player.botStake ?? player.dollarBalance ?? c.botStartBalance)
             : playerDollarStart(player);
+        const demoBot = demo && isManagedDemoBot(room, player);
 
         // 0. Avancerad AI-logik för bottar
         if (player.isBot) {
@@ -15657,7 +15667,7 @@ function processRoom(room) {
                     - (Number(room.reservedCashoutUsd) || 0),
                 );
             const botMax = Math.min(getEconomy(room.entryFeeUsd).botMaxBalance, fundedRoomRemaining);
-            if (botWealth > botMax && !player.adminSpawned) {
+            if (!demoBot && botWealth > botMax && !player.adminSpawned) {
                 if (player.freeTicketRewardFunded || demo) room.foodPoolBalance += botWealth;
                 else room.ownerBalance = (Number(room.ownerBalance) || 0) + botWealth;
                 room.bots = room.bots.filter(b => b.id !== player.id);
@@ -15667,7 +15677,27 @@ function processRoom(room) {
                 return;
             }
 
-            // BOT CASHOUT LOGIC (Only in real rooms, not sandbox/freeplay)
+            if (demoBot && advanceDemoBotCashout(room, player, {
+                mode: 'agar', solPriceUsd: SOL_PRICE_USD,
+                isUnsafe: () => {
+                    if (botCells.length !== 1) return true;
+                    const head = botCells[0];
+                    const zone = room.resetZone;
+                    if (zone?.progress > 0 && Math.hypot(head.x - zone.cx, head.y - zone.cy) + head.radius + 100 >= zone.radius) return true;
+                    return allUsers.some(other => other !== player && other.cells?.some(cell => (
+                        Math.hypot(cell.x - head.x, cell.y - head.y) < (cell.radius || 0) + head.radius + 190
+                        && canAgarCellEat({ eaterCellUsd: agarCellDollarValue(other, cell), victimCellUsd: botWealth })
+                    )));
+                },
+            })) {
+                room.foodPoolBalance += botWealth;
+                room.bots = room.bots.filter(bot => bot !== player);
+                player.cells = []; // Invalidate this tick's cached collision cells.
+                demoBotCashedOut = true;
+                return;
+            }
+
+            // Existing paid-room bot cashouts continue to book owner profit.
             const isFreePlay = demo || room.isSandbox || room.isFreeTicketRoom || process.env.DEV_FREE_PLAY === 'true';
             if (!isFreePlay && !player.adminSpawned) {
                 const head = botCells[0];
@@ -15718,7 +15748,7 @@ function processRoom(room) {
             if (!player.decisionDelay) player.decisionDelay = 250 + Math.random() * 300; // Human-like reaction time (250-550ms)
 
             // Uppdatera mål och beslut endast med jämna mellanrum (reaktionstid)
-            if (Date.now() - player.lastDecisionTime > player.decisionDelay) {
+            if (!(demoBot && player.isCashingOut) && Date.now() - player.lastDecisionTime > player.decisionDelay) {
                 player.lastDecisionTime = Date.now();
                 player.decisionDelay = 250 + Math.random() * 300;
 
@@ -15874,8 +15904,9 @@ function processRoom(room) {
 
         // Calculate absolute target position in the world
         ensureAgarMovementInput(player);
-        const targetWorldX = player.isBot ? player.targetX : (player.x + (player.mouseX || 0));
-        const targetWorldY = player.isBot ? player.targetY : (player.y + (player.mouseY || 0));
+        const demoHolding = demoBot && player.isCashingOut;
+        const targetWorldX = demoHolding ? player.cells[0].x : player.isBot ? player.targetX : (player.x + (player.mouseX || 0));
+        const targetWorldY = demoHolding ? player.cells[0].y : player.isBot ? player.targetY : (player.y + (player.mouseY || 0));
 
         // 1. Beräkna rörelse för alla celler
         for (let i = 0; i < player.cells.length; i++) {
@@ -16081,11 +16112,12 @@ function processRoom(room) {
 
     if (agarAwake) room.ejected.forEach(e => { e.x += e.vx; e.y += e.vy; e.vx *= 0.9; e.vy *= 0.9; });
 
+    if (demoBotCashedOut) allUsers = allUsers.filter(player => player.cells?.length);
     if (agarAwake) rebuildQuadTree(room, allUsers);
 
     // Slither server-side physics tick (40Hz) — network broadcast at 40Hz
     room.resetAt = room.startTime + c.roomDuration;
-    const slitherLeaderboard = slitherAwake ? processSlitherRoom(room, io, User, Transaction) : null;
+    const slitherLeaderboard = slitherAwake ? processSlitherRoom(room, io, User, Transaction, SOL_PRICE_USD) : null;
 
     const slitherMeta = {
         zone: room.isSandbox ? room.sandboxZone || null : getArenaResetZone(room.startTime + c.roomDuration, Date.now(), { radius: SLITHER.worldHalf }),
