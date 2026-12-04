@@ -162,12 +162,12 @@ test('surviv map keeps its 20k world while concentrating loot inside structures'
     )));
 
     assert.equal(SURVIV.worldHalf, 10000);
-    assert.equal(map.landmarks.length, 36);
-    assert.ok(houses.length >= 172 && houses.length <= 182,
+    assert.equal(map.landmarks.length, 39);
+    assert.ok(houses.length >= 172 && houses.length <= 185,
         `expected a deliberate building budget, got ${houses.length}`);
     // Each country home retains the loot of the three cottages it replaces.
     const replacementLootAllowance = houses.filter(house => house.role === 'countryHome').length * 2;
-    assert.ok(chests.length < houses.length + replacementLootAllowance);
+    assert.ok(chests.length < houses.length + replacementLootAllowance + 3);
     assert.deepEqual(new Set(chests.map(item => item.containerType)), new Set([
         'wood_crate', 'supply_crate', 'ammo_crate', 'medical_crate', 'armory_crate',
     ]));
@@ -181,6 +181,111 @@ test('surviv map keeps its 20k world while concentrating loot inside structures'
         assert.ok(pointInHouseFootprint(item.x, item.y, floor), 'indoor loot cannot spawn in a missing L/T-house corner');
     }
     assert.ok(maxExtent <= SURVIV.worldHalf);
+});
+
+test('new rotation landmarks have usable doors and reachable loot around solid furnishings', () => {
+    const map = generateSurvivMap(SURVIV.worldHalf);
+    const sites = [
+        ['canal-pump', 'canalPump', 3, 'ammo_crate'],
+        ['ranger-post', 'rangerPost', 2, 'medical_crate'],
+        ['covered-market', 'marketHall', 4, 'supply_crate'],
+    ];
+    const radius = SURVIV.playerRadius;
+    for (const [type, variant, doorCount, crateType] of sites) {
+        const label = map.landmarks.find(entry => entry.type === type);
+        const floor = map.obstacles.find(o => o.kind === 'houseFloor' && o.landmarkType === type);
+        assert.ok(label && floor && floor.variant === variant && floor.x === label.x && floor.y === label.y, type);
+        const trail = map.obstacles.find(o => o.kind === 'trail_path' && o.landmarkType === type);
+        assert.ok(trail && pointInRect(trail.points[0].x, trail.points[0].y, floor, 80), type);
+        const junction = trail.points.at(-1);
+        assert.ok(map.obstacles.some(o => o.kind === 'road' && o.role === 'networkRoad'
+            && pointInRect(junction.x, junction.y, o)), `${type} approach should meet a highway`);
+        assert.ok(map.obstacles.filter(o => o.kind === 'river' || o.kind === 'water')
+            .every(water => !rotatedRectsOverlap(floor, water)), `${type} foundation should stay dry`);
+
+        const shell = map.obstacles.filter(o => o.houseId === floor.id);
+        const doors = shell.filter(o => o.kind === 'door');
+        const exterior = doors.filter(d => d.entranceRole !== 'interiorDoor');
+        const chests = map.loot.filter(item => item.houseId === floor.id && item.type === 'chest');
+        assert.equal(exterior.length, doorCount, type);
+        assert.equal(doors.length, doorCount + 1, type);
+        assert.equal(chests.length, 2, type);
+        assert.ok(chests.some(c => c.containerType === crateType), type);
+        assert.ok(chests.every(c => !c.contents.money), 'destinations must not create unfunded currency');
+
+        const nearbySolids = map.obstacles.filter(o => o.collidable !== false && o.kind !== 'door'
+            && rectsOverlap(o.x, o.y, o.w, o.h, floor.x, floor.y, floor.w + 200, floor.h + 200))
+            .map(obstacleCollisionRectForTest);
+        const isWalkable = (x, y) => !nearbySolids.some(rect => circleRectCollision(x, y, radius, rect))
+            && !chests.some(c => Math.hypot(c.x - x, c.y - y) < radius + c.hitRadius);
+        const inside = [];
+        for (const door of exterior) {
+            const dx = (door.role === 'east' ? 1 : 0) - (door.role === 'west' ? 1 : 0);
+            const dy = (door.role === 'south' ? 1 : 0) - (door.role === 'north' ? 1 : 0);
+            const panels = [-1, 1].map(openDirection => getSurvivDoorCollisionRect({ ...door, isOpen: true, openDirection }));
+            for (let distance = -32; distance <= 88; distance += 4) {
+                const x = door.x + dx * distance;
+                const y = door.y + dy * distance;
+                assert.ok(isWalkable(x, y) && panels.every(panel => !circleRectCollision(x, y, radius, panel)),
+                    `${type} ${door.role} approach obstructed at ${distance}`);
+            }
+            inside.push({ x: door.x - dx * 32, y: door.y - dy * 32 });
+        }
+
+        // Walk from one door through the whole building at player radius.
+        // Keep furniture and loot blockers present and open the interior leaf.
+        const panels = doors.map(door => getSurvivDoorCollisionRect({ ...door, isOpen: true, openDirection: 1 }));
+        const step = 6;
+        const origin = inside[0];
+        const visited = new Set(['0,0']);
+        const queue = [[0, 0]];
+        const reached = [];
+        for (let i = 0; i < queue.length; i++) {
+            const [ix, iy] = queue[i];
+            reached.push({ x: origin.x + ix * step, y: origin.y + iy * step });
+            for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                const nx = ix + dx;
+                const ny = iy + dy;
+                const key = `${nx},${ny}`;
+                if (visited.has(key)) continue;
+                visited.add(key);
+                const x = origin.x + nx * step;
+                const y = origin.y + ny * step;
+                if (!pointInRect(x, y, floor, -radius) || !isWalkable(x, y)
+                    || panels.some(panel => circleRectCollision(x, y, radius, panel))) continue;
+                queue.push([nx, ny]);
+            }
+        }
+        assert.ok(inside.every(door => reached.some(p => Math.hypot(p.x - door.x, p.y - door.y) <= step)),
+            `${type} exits must connect indoors`);
+        assert.ok(chests.every(c => reached.some(p => Math.hypot(p.x - c.x, p.y - c.y) <= 48)),
+            `${type} loot must be approachable`);
+
+        const entry = exterior.find(d => d.entranceRole === 'mainEntrance');
+        const dx = (entry.role === 'east' ? 1 : 0) - (entry.role === 'west' ? 1 : 0);
+        const dy = (entry.role === 'south' ? 1 : 0) - (entry.role === 'north' ? 1 : 0);
+        const room = { ...map, id: type, players: [], bots: [], bullets: [], spectators: [],
+            _nextSurvivBotSyncAt: Infinity, _nextSurvivAirdropAt: Infinity };
+        const player = createSurvivPlayer(type, null, 'Route Tester', '#fff', room);
+        Object.assign(player, { x: entry.x + dx * 46, y: entry.y + dy * 46, inputDx: -dx, inputDy: -dy });
+        room.players.push(player);
+        const resetAt = Date.now() + 600000;
+        const distanceOutside = () => (player.x - entry.x) * dx + (player.y - entry.y) * dy;
+        for (let tick = 0; tick < 14; tick++) processSurvivRoom(room, silentIo, resetAt);
+        assert.ok(distanceOutside() >= radius, `${type} closed door should block movement`);
+        player.toggleDoorId = entry.id;
+        assert.equal(toggleSurvivDoor(player, room, Date.now()), true, type);
+        let state;
+        for (let tick = 0; tick < 10; tick++) state = processSurvivRoom(room, silentIo, resetAt);
+        assert.ok(distanceOutside() <= -radius && player.surface === 'indoor', `${type} player should enter`);
+        let snapshot;
+        broadcastSurvivState(room, { to: () => ({ emit: (event, data) => {
+            if (event === 'survivTick') snapshot = data;
+        } }) }, state, {});
+        assert.ok(snapshot.obstacles.some(o => o.id === floor.id && o.variant === variant), `${type} roof metadata`);
+        assert.ok(snapshot.obstacles.some(o => o.id === entry.id && o.isOpen), `${type} open door snapshot`);
+        assert.ok(snapshot.fullMap.landmarks.some(o => o.name === label.name), `${type} full map label`);
+    }
 });
 
 test('Glasshouse Gardens fills the central-west rotation with breakable cover and useful loot', () => {
@@ -1353,7 +1458,7 @@ test('surviv adds curved trails and varied natural detail without another buildi
         .filter(obstacle => obstacle.kind === 'bush' && obstacle.variant)
         .map(obstacle => obstacle.variant));
 
-    assert.equal(trails.length, 15);
+    assert.equal(trails.length, 18);
     assert.ok(trails.every(trail => trail.collidable === false));
     assert.ok(trails.every(trail => trail.points.length >= 5 && trail.width >= 48));
     assert.ok(trails.some(trail => trail.variant === 'boardwalk'));

@@ -10,6 +10,7 @@ import { directionalWarnings } from './directional-warnings.js';
 import { getArenaResetZone, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
 import { SURVIV_STANDARD_FIREARM_IDS, SURVIV_WEAPONS } from './surviv-weapons.js';
 import { collectSurvivCombatEvents, recordSurvivBulletImpact, recordSurvivCombatEvent } from './surviv-combat-presentation.js';
+import { advanceBouncingBody, sweepCircleCircle, sweepCircleRect } from './surviv-physics.js';
 
 import { emitGameSnapshot, isGameTransportReady } from './game-network.js';
 
@@ -2398,7 +2399,7 @@ function addLargeResidence(obstacles, loot, spawnPoints, x, y, options = {}) {
     return floor;
 }
 
-function placeCountryHomeLoot(obstacles, loot, home) {
+function placeAuthoredBuildingChests(obstacles, loot, home) {
     const rooms = obstacles.filter(o => o.houseId === home.id && o.kind === 'roomZone');
     const solids = obstacles.filter(o => o.houseId === home.id && o.collidable !== false);
     const sweeps = solids.filter(o => o.kind === 'door').map(getInteriorDoorSwingRect);
@@ -4230,6 +4231,18 @@ function addTrailPath(obstacles, points, opts = {}) {
 
 const WILDERNESS_TRAIL_PLANS = [
     { points: [
+        { x: 1535, y: -926 }, { x: 1710, y: -927 }, { x: 1950, y: -874 },
+        { x: 2240, y: -902 }, { x: 2500, y: -902 },
+    ], opts: { width: 52, variant: 'gravel', role: 'rotationAccess', landmarkType: 'canal-pump', label: 'Pump Station Track' } },
+    { points: [
+        { x: 1484, y: -3614 }, { x: 1484, y: -3700 }, { x: 1442, y: -3810 },
+        { x: 1424, y: -3900 }, { x: 1424, y: -4000 },
+    ], opts: { width: 50, variant: 'forest', role: 'rotationAccess', landmarkType: 'ranger-post', label: 'North Ridge Track' } },
+    { points: [
+        { x: 1290, y: 2398 }, { x: 1290, y: 2310 }, { x: 1250, y: 2195 },
+        { x: 1235, y: 2100 }, { x: 1235, y: 2000 },
+    ], opts: { width: 56, variant: 'gravel', role: 'rotationAccess', landmarkType: 'covered-market', label: 'Market Approach' } },
+    { points: [
         { x: 700, y: -7200 }, { x: 790, y: -7010 }, { x: 860, y: -6840 },
         { x: 1500, y: -6500 }, { x: 2500, y: -6100 },
     ], opts: { width: 58, variant: 'gravel', role: 'supplyAccess', landmarkType: 'supply-cache', label: 'Ranger Cache Track' } },
@@ -5696,6 +5709,117 @@ function addGlasshouseGardens(obstacles, loot, spawnPoints, x, y) {
     );
 }
 
+const ROTATION_LANDMARKS = [
+    {
+        type: 'canal-pump', name: 'Canal Pump Station', variant: 'canalPump',
+        x: 1150, y: -1020, w: 656, h: 400, wall: 16, ground: 'industrial', pad: 'steelPlate',
+        doors: [['west', -92], ['east', 94], ['south', 205]],
+        partition: ['vertical', -83, 55],
+        rooms: [
+            { zone: ['control-room', -199, 0, 204, 358], props: [
+                ['controlConsole', -215, 54, 100, 38], ['toolCabinet', -135, -130, 32, 54],
+            ], chest: ['ammo_crate', -250, 140] },
+            { zone: ['machine-room', 118, 0, 374, 358], props: [
+                ['pumpAssembly', 62, -107, 108, 68], ['generator', 218, -88, 83, 54],
+                ['workbench', 46, 135, 96, 38],
+            ], chest: ['supply_crate', 225, -145] },
+        ],
+        cover: [['sandbag', 85, -270, 104, 26], ['crate', -407, 133, 52, 48]],
+    },
+    {
+        type: 'ranger-post', name: 'North Ridge Ranger Post', variant: 'rangerPost',
+        x: 1380, y: -3370, w: 480, h: 368, wall: 14, ground: 'woods', pad: 'woodDeck',
+        doors: [['south', -120], ['north', 104]],
+        partition: ['vertical', -10, -5],
+        rooms: [
+            { zone: ['bedroom', -122, 0, 198, 332], props: [
+                ['bunkBed', -177, -89, 49, 91], ['wardrobe', -59, -117, 36, 67],
+            ], chest: ['medical_crate', -156, 50] },
+            { zone: ['study', 111, 0, 218, 332], props: [
+                ['mapTable', 110, 67, 87, 52], ['bookshelf', 190, 43, 30, 106],
+                ['desk', 170, -68, 70, 34],
+            ], chest: ['wood_crate', 65, 140] },
+        ],
+        cover: [['fallenLog', -296, -92, 82, 24], ['rock', 300, 106, 74, 54]],
+    },
+    {
+        type: 'covered-market', name: 'Southline Covered Market', variant: 'marketHall',
+        x: 1080, y: 2710, w: 752, h: 504, wall: 16, ground: 'courtyard', pad: 'brickPavers',
+        doors: [['west', 112], ['east', -8], ['south', 29], ['north', 210]],
+        partition: ['horizontal', -103, -154],
+        rooms: [
+            { zone: ['stockroom', 0, -176, 710, 118], props: [
+                ['storageShelf', -278, -206, 113, 32], ['palletStack', 57, -179, 62, 50],
+            ], chest: ['supply_crate', 6, -202] },
+            { zone: ['shop-front', 0, 71, 710, 320], props: [
+                ['marketStall', -241, 42, 104, 40], ['marketStall', -76, 43, 105, 40],
+                ['marketStall', 126, -20, 98, 42], ['marketStall', 234, 155, 108, 44],
+                ['storageShelf', -253, 178, 101, 34],
+            ], chest: ['wood_crate', 310, 187] },
+        ],
+        cover: [['crate', -300, -316, 52, 52], ['sandbag', 258, 329, 112, 27], ['crate', 464, 152, 55, 53]],
+    },
+];
+
+function addRotationLandmark(obstacles, loot, spawnPoints, site) {
+    const { type: landmarkType, x, y, w, h, variant, wall } = site;
+    addObstacle(obstacles, 'field', x, y, w + 230, h + 216, {
+        collidable: false, variant: site.ground, role: 'rotationGrounds', landmarkType,
+    });
+    const floor = addObstacle(obstacles, 'houseFloor', x, y, w, h, {
+        collidable: false, variant, label: site.name, role: 'rotationLandmark', landmarkType,
+        orientation: site.doors[0][0],
+    });
+    const shell = { houseId: floor.id, landmarkType, role: 'exteriorWall' };
+    const doorSpan = compactDoorSpan(98, variant);
+    for (const [side, dx, dy] of [['north', 0, -1], ['south', 0, 1], ['west', -1, 0], ['east', 1, 0]]) {
+        const horizontal = dy !== 0;
+        const wx = x + dx * (w - wall) / 2;
+        const wy = y + dy * (h - wall) / 2;
+        const doorway = site.doors.find(([doorSide]) => doorSide === side);
+        if (!doorway) {
+            addWall(obstacles, wx, wy, horizontal ? w : wall, horizontal ? wall : h, variant, shell);
+            continue;
+        }
+        const [, offset] = doorway;
+        const doorX = wx + (horizontal ? offset : 0);
+        const doorY = wy + (horizontal ? 0 : offset);
+        if (horizontal) addHorizontalWallWithOpening(obstacles, wx, wy, w, wall, variant, doorX, doorSpan, shell);
+        else addVerticalWallWithOpening(obstacles, wx, wy, h, wall, variant, doorY, doorSpan, shell);
+        addDoor(obstacles, floor.id, doorX, doorY, horizontal ? doorSpan + 2 : wall * 0.9,
+            horizontal ? wall * 0.9 : doorSpan + 2, variant, side,
+            side === site.doors[0][0] ? 'mainEntrance' : 'serviceEntrance');
+        addObstacle(obstacles, 'entrancePad', doorX + dx * 40, doorY + dy * 40,
+            horizontal ? 86 : 70, horizontal ? 70 : 86, {
+                collidable: false, variant: site.pad, landmarkType, role: 'rotationEntrance',
+            });
+        spawnPoints.push({ x: doorX + dx * 92, y: doorY + dy * 92 });
+    }
+
+    const [axis, offset, door] = site.partition;
+    const gap = [{ center: door, size: 96 }];
+    const partition = { houseId: floor.id, landmarkType };
+    if (axis === 'vertical') addVerticalInteriorWallSegments(obstacles, x + offset, y, h - wall, wall, gap, variant, partition);
+    else addHorizontalInteriorWallSegments(obstacles, x, y + offset, w - wall, wall, gap, variant, partition);
+
+    for (const { zone: [name, rx, ry, rw, rh], props, chest } of site.rooms) {
+        const room = addRoomZone(obstacles, floor.id, x + rx, y + ry, rw, rh, name);
+        for (const [propVariant, px, py, pw, ph] of props) {
+            addObstacle(obstacles, 'furniture', x + px, y + py, pw, ph, {
+                variant: propVariant, houseId: floor.id, roomId: room.id, landmarkType, role: name,
+            });
+        }
+        const [containerType, cx, cy] = chest;
+        loot.push(makeChest(x + cx, y + cy, containerType === 'supply_crate' ? 'rare' : 'common', null, 'map', {
+            houseId: floor.id, landmarkType, room: name, containerType,
+        }));
+    }
+    placeAuthoredBuildingChests(obstacles, loot, floor);
+    for (const [kind, px, py, pw, ph] of site.cover) {
+        addObstacle(obstacles, kind, x + px, y + py, pw, ph, { landmarkType, role: 'rotationCover' });
+    }
+}
+
 export function generateSurvivMap(worldHalf) {
     const obstacles = [];
     const loot = [];
@@ -5756,6 +5880,7 @@ export function generateSurvivMap(worldHalf) {
         servicesPos, fireStationPos, orchardPos,
         motelPos, rangerLodgePos, lumberworksPos,
         riversidePos, eastgatePos, westportPos, railDepotPos, civicQuarterPos, glasshousePos, casinoPos,
+        ...ROTATION_LANDMARKS.map(site => ({ x: site.x, y: site.y, w: site.w + 230, h: site.h + 216 })),
     ];
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -5911,6 +6036,11 @@ export function generateSurvivMap(worldHalf) {
     addCasino(obstacles, loot, spawnPoints, casinoPos.x, casinoPos.y);
     landmarks.push({ name: 'Golden Clover Casino', x: casinoPos.x, y: casinoPos.y, type: 'casino' });
 
+    for (const site of ROTATION_LANDMARKS) {
+        addRotationLandmark(obstacles, loot, spawnPoints, site);
+        landmarks.push({ name: site.name, x: site.x, y: site.y, type: site.type });
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // ROAD NETWORK (Structured Highways)
     // ─────────────────────────────────────────────────────────────────────────
@@ -6061,7 +6191,7 @@ export function generateSurvivMap(worldHalf) {
             for (const room of rooms.slice(-2)) {
                 loot.push(makeChest(room.x, room.y, 'common', null, 'map', { houseId: home.id, room: room.variant }));
             }
-            placeCountryHomeLoot(obstacles, loot, home);
+            placeAuthoredBuildingChests(obstacles, loot, home);
         } else {
             addRoadsideHamlet(obstacles, loot, spawnPoints, plan.x, plan.y, plan.orientation);
         }
@@ -6582,6 +6712,7 @@ function pickupGroundWeapon(entity, room, targetId = null) {
         .filter(({ item }) => item.type === 'weapon' && item.weaponType && WEAPONS[item.weaponType])
         .filter(({ item }) => (!item.pickupAfter || Date.now() >= item.pickupAfter)
             && dist(entity.x, entity.y, item.x, item.y) <= SURVIV.lootPickupRadius + 24)
+        .filter(({ item }) => canReachGroundLoot(entity, item, room))
         .filter(({ item }) => !targetId || item.id === targetId)
         .filter(({ item }) => !entity.isBot || getBotWeaponUpgrade(entity, item.weaponType))
         .sort((a, b) => {
@@ -6673,6 +6804,7 @@ function swapGroundVest(entity, room, requestedId) {
     const item = candidate.item;
     if (item.pickupAfter && now < item.pickupAfter) return false;
     if (dist(entity.x, entity.y, item.x, item.y) > SURVIV.lootPickupRadius + 24) return false;
+    if (!canReachGroundLoot(entity, item, room)) return false;
 
     const incomingLevel = normalizeVestLevel(item.vestLevel);
     const previousLevel = normalizeVestLevel(entity.vestLevel);
@@ -7538,10 +7670,7 @@ function dropDeathLoot(room, entity) {
     const scatter = (index, total, radius = 36) => {
         const angle = (index / Math.max(1, total)) * Math.PI * 2 + Math.random() * 0.35;
         const distance = 16 + Math.random() * radius;
-        return {
-            x: entity.x + Math.cos(angle) * distance,
-            y: entity.y + Math.sin(angle) * distance,
-        };
+        return findContainerDropPosition(entity, room, angle, distance);
     };
     const drops = [];
     const money = Math.max(0, Number(entity.dollarBalance || 0));
@@ -7690,20 +7819,13 @@ function refreshOpenedContainer(entity, room) {
 }
 
 function getContainerDropSurface(item, room) {
-    if (!item.houseId) return null;
-    const roomZones = (room.obstacles || []).filter(obstacle => (
-        obstacle.kind === 'roomZone'
-        && obstacle.houseId === item.houseId
-        && (!item.room || obstacle.variant === item.room)
-    ));
-    const containingRoom = roomZones.find(zone => {
-        const local = toRectLocal(item.x, item.y, zone);
-        return Math.abs(local.x) <= zone.w / 2 && Math.abs(local.y) <= zone.h / 2;
-    });
-    if (containingRoom) return containingRoom;
-    return (room.obstacles || []).find(obstacle => (
-        obstacle.kind === 'houseFloor' && obstacle.id === item.houseId
-    )) || null;
+    // Infer physical containment too: player/death drops and some authored
+    // crates have no houseId. Footprints, not bounding boxes, define L-houses.
+    const surfaces = queryObstacles(room, item.x, item.y, 1, false)
+        .filter(o => (o.kind === 'roomZone' || o.kind === 'houseFloor') && pointInRect(item.x, item.y, o));
+    return surfaces.find(o => o.kind === 'roomZone' && (!item.houseId || o.houseId === item.houseId))
+        || surfaces.find(o => o.kind === 'houseFloor' && o.id === item.houseId)
+        || surfaces.find(o => o.kind === 'houseFloor') || null;
 }
 
 function clampPointToRectInset(x, y, rect, inset) {
@@ -7714,39 +7836,81 @@ function clampPointToRectInset(x, y, rect, inset) {
 }
 
 function isContainerDropPositionClear(room, x, y) {
+    if (Math.max(Math.abs(x), Math.abs(y)) > SURVIV.worldHalf - 14) return false;
     return !queryObstacles(room, x, y, 34, true).some(obstacle => (
-        obstacle.kind !== 'houseFloor'
-        && obstacle.kind !== 'roomZone'
-        && obstacle.kind !== 'door'
-        && circleRectCollision(x, y, 14, getObstacleCollisionRect(obstacle))
-    ));
+        !obstacle._destroyed && circleRectCollision(x, y, 14, getObstacleCollisionRect(obstacle))
+    )) && !querySurvivLoot(room, x, y, 60).some(({ item }) => isSolidLootContainer(item)
+        && dist(x, y, item.x, item.y) < 14 + (Number(item.hitRadius) || 24));
+}
+
+function firstSmallBodyHit(room, x, y, dx, dy, radius, includeContainers = true) {
+    const mx = x + dx / 2, my = y + dy / 2, range = Math.hypot(dx, dy) / 2 + radius + 1;
+    let best = null;
+    const accept = hit => { if (hit && (!best || hit.t < best.t)) best = hit; };
+    for (const obstacle of queryObstacles(room, mx, my, range, true)) {
+        if (!obstacle._destroyed) accept(sweepCircleRect(x, y, dx, dy, radius, getObstacleCollisionRect(obstacle)));
+    }
+    if (includeContainers) for (const { item } of querySurvivLoot(room, mx, my, range + 40)) {
+        if (isSolidLootContainer(item)) accept(sweepCircleCircle(x, y, dx, dy, radius,
+            item.x, item.y, Number(item.hitRadius) || 24));
+    }
+    const limit = SURVIV.worldHalf - radius;
+    for (const [position, delta, axis] of [[x, dx, 'x'], [y, dy, 'y']]) {
+        if (Math.abs(delta) < 1e-9) continue;
+        const sign = Math.sign(delta), t = (sign * limit - position) / delta;
+        if (t >= 0 && t <= 1) accept({ t, nx: axis === 'x' ? -sign : 0, ny: axis === 'y' ? -sign : 0 });
+    }
+    return best;
+}
+
+function canReachGroundLoot(entity, item, room) {
+    return !firstSmallBodyHit(room, entity.x, entity.y, item.x - entity.x, item.y - entity.y, 0, false);
+}
+
+function dropSurfaceContains(surface, x, y, inset = 22) {
+    if (!pointInRect(x, y, surface)) return false;
+    const local = toRectLocal(x, y, surface);
+    if (Array.isArray(surface.footprint) && surface.footprint.length >= 3) {
+        return surface.footprint.every((a, i, points) => {
+            const b = points[(i + 1) % points.length];
+            return distanceToSegment(local.x, local.y, a.x, a.y, b.x, b.y) >= inset;
+        });
+    }
+    return Math.abs(local.x) <= surface.w / 2 - inset && Math.abs(local.y) <= surface.h / 2 - inset;
 }
 
 function findContainerDropPosition(item, room, angle, scatter) {
     const surface = getContainerDropSurface(item, room);
-    if (!surface) {
-        return {
-            x: item.x + Math.cos(angle) * scatter,
-            y: item.y + Math.sin(angle) * scatter,
-        };
-    }
-
-    // Search inward around the intended throw direction. Clamping every candidate
-    // to the same convex room/floor also keeps the complete flight path indoors.
+    // Test the whole route, not merely a clear landing point across a wall.
     const angleOffsets = [0, 0.42, -0.42, 0.84, -0.84, 1.26, -1.26, Math.PI];
-    const radii = [scatter, scatter * 0.76, scatter * 0.52, 22, 10];
+    const radii = [scatter, scatter * 0.76, scatter * 0.52, 22, 10, 0];
     for (const radius of radii) {
         for (const offset of angleOffsets) {
-            const candidate = clampPointToRectInset(
-                item.x + Math.cos(angle + offset) * radius,
-                item.y + Math.sin(angle + offset) * radius,
-                surface,
-                22,
-            );
-            if (isContainerDropPositionClear(room, candidate.x, candidate.y)) return candidate;
+            let candidate = { x: clamp(item.x + Math.cos(angle + offset) * radius, -SURVIV.worldHalf + 14, SURVIV.worldHalf - 14),
+                y: clamp(item.y + Math.sin(angle + offset) * radius, -SURVIV.worldHalf + 14, SURVIV.worldHalf - 14) };
+            if (surface && !surface.footprint) candidate = clampPointToRectInset(candidate.x, candidate.y, surface, 22);
+            if (surface && !dropSurfaceContains(surface, candidate.x, candidate.y)) continue;
+            if (!isContainerDropPositionClear(room, candidate.x, candidate.y)) continue;
+            const dx = candidate.x - item.x, dy = candidate.y - item.y;
+            if (firstSmallBodyHit(room, item.x, item.y, dx, dy, 14)) continue;
+            // A concave floor's endpoints may both be inside while the route
+            // cuts across its outdoor notch. Sweep against every boundary edge.
+            if (surface?.footprint) {
+                const crossesEdge = surface.footprint.some((a, i, points) => {
+                    const b = points[(i + 1) % points.length];
+                    const middle = fromRectLocal((a.x + b.x) / 2, (a.y + b.y) / 2, surface);
+                    return sweepCircleRect(item.x, item.y, dx, dy, 14, { ...middle,
+                        w: dist(a.x, a.y, b.x, b.y), h: 0,
+                        rotation: (surface.rotation || 0) + Math.atan2(b.y - a.y, b.x - a.x) });
+                });
+                if (crossesEdge) continue;
+            }
+            return candidate;
         }
     }
-    return clampPointToRectInset(item.x, item.y, surface, 22);
+    // Preserve every item/value if the surrounding space is completely full.
+    // Staying at the source is safer than teleporting through a wall.
+    return { x: item.x, y: item.y };
 }
 function breakLootContainer(entity, room, item) {
     if (!item || (item.type !== 'chest' && item.type !== 'deathCrate')) return false;
@@ -8036,6 +8200,9 @@ function throwSurvivGrenade(entity, room, now) {
         SURVIV.grenadeMaxRange,
     );
     const spawnOffset = SURVIV.playerRadius + 8;
+    const spawnDx = Math.cos(angle) * spawnOffset, spawnDy = Math.sin(angle) * spawnOffset;
+    const spawnHit = firstSmallBodyHit(room, entity.x, entity.y, spawnDx, spawnDy, 6);
+    const spawnT = spawnHit ? Math.max(0, spawnHit.t - .02 / spawnOffset) : 1;
     const flightTicks = Math.max(1, Math.round(SURVIV.grenadeFuseMs / (1000 / TICK_RATE)));
     const drag = 0.96;
     const travelMultiplier = (1 - Math.pow(drag, flightTicks)) / (1 - drag);
@@ -8044,8 +8211,8 @@ function throwSurvivGrenade(entity, room, now) {
         id: randId(),
         ownerId: entity.id,
         ownerIsBot: !!entity.isBot,
-        x: entity.x + Math.cos(angle) * spawnOffset,
-        y: entity.y + Math.sin(angle) * spawnOffset,
+        x: entity.x + spawnDx * spawnT,
+        y: entity.y + spawnDy * spawnT,
 
         vx: Math.cos(angle) * throwSpeed,
         vy: Math.sin(angle) * throwSpeed,
@@ -8150,9 +8317,9 @@ function dropPlayerItem(entity, room) {
     if (!itemKey) return;
 
     const inv = ensureInventory(entity);
-    const offset = () => (Math.random() - 0.5) * 48;
-    const dropX = entity.x + offset();
-    const dropY = entity.y + offset();
+    const position = findContainerDropPosition(entity, room, Math.random() * Math.PI * 2, 24);
+    const dropX = position.x;
+    const dropY = position.y;
 
     if (itemKey === 'weapon') {
         const idx = Number.isInteger(slotIdx) ? slotIdx : entity.activeWeaponSlot;
@@ -8239,6 +8406,7 @@ function pickupLoot(entity, room) {
             continue;
         } else {
             if (item.type === 'weapon' && !entity.isBot) continue;
+            if (!canReachGroundLoot(entity, item, room)) continue;
             let requested = null;
             let quantityKey = null;
             if (item.type === 'money') requested = { money: Number(item.dollarValue || item.amount || 0) };
@@ -8307,10 +8475,20 @@ function updateBullets(room, now, effectiveRadius) {
         const bullet = room.bullets[i];
         const previousX = bullet.x;
         const previousY = bullet.y;
-        bullet.x += bullet.vx;
-        bullet.y += bullet.vy;
-
         if (bullet.isGrenade) {
+            // A door may close on an already resting grenade between ticks.
+            // Separate it before sweeping, without restarting its life/fuse.
+            for (const obstacle of queryObstacles(room, bullet.x, bullet.y, 20, true)) {
+                if (obstacle._destroyed) continue;
+                const rect = getObstacleCollisionRect(obstacle);
+                if (!circleRectCollision(bullet.x, bullet.y, 6, rect)) continue;
+                const separated = resolveCircleRect(bullet.x, bullet.y, 6.02, rect);
+                bullet.x = separated.x; bullet.y = separated.y;
+                bullet.bounceCount = (bullet.bounceCount || 0) + 1;
+            }
+            // The hand offset and every flight step use the same swept body:
+            // no wall tunnelling, including thin/rotated walls and open leaves.
+            advanceBouncingBody(bullet, (x, y, dx, dy) => firstSmallBodyHit(room, x, y, dx, dy, 6));
             bullet.vx *= 0.96;
             bullet.vy *= 0.96;
             if (now >= bullet.detonateAt
@@ -8321,6 +8499,9 @@ function updateBullets(room, now, effectiveRadius) {
             }
             continue;
         }
+
+        bullet.x += bullet.vx;
+        bullet.y += bullet.vy;
 
         const distanceMoved = Math.hypot(bullet.vx, bullet.vy);
         bullet.distanceTravelled = (Number(bullet.distanceTravelled) || 0) + distanceMoved;
@@ -9569,7 +9750,7 @@ export function broadcastSurvivState(room, io, lbData, meta) {
 
         const visibleBullets = room.bullets
             .filter(b => b.ownerId === youId || isInView(viewX, viewY, b.x, b.y, range + 300))
-            .map(b => ({ id: b.id, shotId: b.shotId, x: b.x, y: b.y, vx: b.vx, vy: b.vy, ownerId: b.ownerId, weaponType: b.weaponType, isGrenade: !!b.isGrenade, detonateAt: b.detonateAt || 0 }));
+            .map(b => ({ id: b.id, shotId: b.shotId, x: b.x, y: b.y, vx: b.vx, vy: b.vy, ownerId: b.ownerId, weaponType: b.weaponType, isGrenade: !!b.isGrenade, bounceCount: b.isGrenade ? (b.bounceCount || 0) : undefined, detonateAt: b.detonateAt || 0 }));
         const visibleDeathMarkers = room.deathMarkers
             .filter(marker => isInView(viewX, viewY, marker.x, marker.y, range))
             .map(marker => ({ ...marker }));
