@@ -27,6 +27,7 @@ import { sendAndConfirmEntryTransaction } from './entry-confirmation.js';
 import { createJoinWaiters, requireResumeTarget } from './join-waiters.js';
 import { visitorKey, createVisitorTracker, depositGrowthPipeline, summarizeDepositGrowth, getVisitorAnalytics } from './platform-analytics.js';
 import { buildAdminOverviewBreakdowns, overviewMoneyBandStages } from './admin-overview-breakdowns.js';
+import { clashOverviewCashoutsUnion, clashOverviewEntriesUnion, NOT_CLASH_OVERVIEW_ROW, overviewModeExpression } from './admin-overview-modes.js';
 import { adminBehaviorWindow, classifyAdminDevice, observedDeviceDaysPipeline, summarizeAdminPlayerBehavior, userStatsScopeKey } from './admin-player-insights.js';
 import * as solanaWeb3 from '@solana/web3.js';
 import {
@@ -6876,7 +6877,7 @@ async function getAdminOverviewAnalytics(requestedDays) {
     const depositUsdForBand = { $let: { vars: { known: numeric('$meta.amountUsd') }, in: {
         $cond: [{ $gt: ['$$known', 0] }, '$$known', { $multiply: [numeric('$amount'), Math.max(0, Number(SOL_PRICE_USD) || 0)] }],
     } } };
-    const modeForCashout = { $ifNull: ['$meta.mode', { $ifNull: ['$meta.gameMode', 'unknown'] }] };
+    const clashOverviewWindow = { from: previousStart, to: now, excludedUserIds, solPrice: Math.max(0, Number(SOL_PRICE_USD) || 0) };
 
     const depositAnalyticsMatch = await reportedTxMatch({
         ...customerScope,
@@ -6955,8 +6956,11 @@ async function getAdminOverviewAnalytics(requestedDays) {
                         ],
                     },
                     _overviewEntryUsd: numeric('$meta.entryFeeUsd'),
+                    _overviewMode: overviewModeExpression(),
                 },
             },
+            { $match: NOT_CLASH_OVERVIEW_ROW },
+            clashOverviewEntriesUnion(clashOverviewWindow),
             {
                 $facet: {
                     summary: [{
@@ -6989,7 +6993,7 @@ async function getAdminOverviewAnalytics(requestedDays) {
                         { $match: { createdAt: { $gte: rangeStart } } },
                         {
                             $group: {
-                                _id: { $ifNull: ['$meta.mode', 'unknown'] },
+                                _id: '$_overviewMode',
                                 games: { $sum: 1 },
                                 paidGames: { $sum: { $cond: [isPaid, 1, 0] } },
                                 freeGames: { $sum: { $cond: [isPaid, 0, 1] } },
@@ -7037,6 +7041,9 @@ async function getAdminOverviewAnalytics(requestedDays) {
         ]),
         Transaction.aggregate([
             { $match: cashoutAnalyticsMatch },
+            { $set: { _overviewMode: overviewModeExpression() } },
+            { $match: NOT_CLASH_OVERVIEW_ROW },
+            clashOverviewCashoutsUnion(clashOverviewWindow),
             {
                 $facet: {
                     summary: [{
@@ -7054,7 +7061,7 @@ async function getAdminOverviewAnalytics(requestedDays) {
                     ],
                     feesByMode: [
                         { $match: { createdAt: { $gte: rangeStart } } },
-                        { $group: { _id: modeForCashout, usd: { $sum: numeric('$meta.platformFee') } } },
+                        { $group: { _id: '$_overviewMode', usd: { $sum: numeric('$meta.platformFee') } } },
                     ],
                     daily: [
                         { $match: { createdAt: { $gte: rangeStart } } },
@@ -7184,7 +7191,7 @@ async function getAdminOverviewAnalytics(requestedDays) {
     const previousDepositsUsd = Number(((Number(depositSummary.previousSol) || 0) * SOL_PRICE_USD).toFixed(2));
 
     return {
-        schemaVersion: 5,
+        schemaVersion: 6,
         breakdowns: buildAdminOverviewBreakdowns({
             newUserCount, newUsersWhoPlayed, newUsersWhoPaid, newUserIds, from: rangeStart,
             visitorData, depositAccounts: depositGrowthData[0]?.accounts || [], currentPlayers, gameModes: gameData.modes || [],

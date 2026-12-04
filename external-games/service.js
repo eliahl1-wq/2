@@ -118,6 +118,8 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 seats.createIndex({ state: 1, joinedAt: 1 }),
                 matches.createIndex({ fingerprint: 1 }, { unique: true, partialFilterExpression: { fingerprint: { $type: 'string' } } }),
                 matches.createIndex({ state: 1, nextCheck: 1 }),
+                matches.createIndex({ provider: 1, state: 1, 'result.battleAt': 1 }),
+                matches.createIndex({ provider: 1, 'paid.status': 1, 'paid.settledAt': 1 }),
                 matches.createIndex({ 'players.id': 1, createdAt: -1 }),
                 ...(payments ? [matches.createIndex({ entry: 1, 'paid.closed': 1, 'paid.nextCheck': 1 }),
                     matches.createIndex({ 'paid.escrow': 1, 'paid.closed': 1, updatedAt: -1 }),
@@ -1066,7 +1068,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             ...(payingWinner && { 'result.settlement': { status: 'settled', recipientId: current.result.winnerId,
                 amountLamports: record.transfers.find(transfer => transfer.kind === 'winner').amountLamports,
                 networkFeeLamports: record.networkFeeLamports || 0, signature: update.signature } }),
-            'paid.settlementSignature': update.signature,
+            'paid.settlementSignature': update.signature, 'paid.settledAt': new Date(clock()),
         } }, { writeConcern: { w: 'majority' } });
     }
 

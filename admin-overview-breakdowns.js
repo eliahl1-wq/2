@@ -5,7 +5,8 @@ const names = {
     agar: 'Agar Normal', slither: 'Slither Normal', surviv: 'Surviv',
     'competitive-slither': 'Slither Arena', 'br-agar': 'Agar Battle Royale',
     'br-slither': 'Slither Battle Royale', 'br-surviv': 'Surviv Battle Royale',
-    unknown: 'Other / unspecified',
+    'clash-royale': 'Clash Royale · Triple Draft', 'clash-royale-classic': 'Clash Royale · Classic 1v1',
+    unknown: 'Mode not recorded', unrecorded: 'Mode not recorded',
 };
 const modeLabel = value => names[value] || String(value || 'Other / unspecified').replace(/-/g, ' ');
 const sweepNames = {
