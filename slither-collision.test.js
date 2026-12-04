@@ -238,7 +238,7 @@ test('Side impact inside the neck area is non-lethal', () => {
     assert.ok(!dead.has('B'), 'Snake B should survive');
 });
 
-test('Head-on collision (same size): head contact alone is non-lethal', () => {
+test('Head-on collision (same size): both snakes die', () => {
     // Head distance is 10 (which is < head-head threshold of ~11.53)
     // Tails are at -10 and 20 respectively, so they are far from heads (> 20, no body collision).
     const snakeA = {
@@ -262,11 +262,11 @@ test('Head-on collision (same size): head contact alone is non-lethal', () => {
 
     const dead = resolveAllSnakeCollisions(allSnakes);
 
-    assert.ok(!dead.has('A'), 'Snake A should survive pure head contact');
-    assert.ok(!dead.has('B'), 'Snake B should survive pure head contact');
+    assert.equal(dead.get('A'), snakeB);
+    assert.equal(dead.get('B'), snakeA);
 });
 
-test('Head-on collision (different size): head contact alone is non-lethal', () => {
+test('Head-on collision (different size): balance does not save either snake', () => {
     // Snake A is 2x larger than B
     // Head distance is 10 (which is < head-head threshold of ~11.95)
     // Tails are far, preventing body collision.
@@ -291,8 +291,16 @@ test('Head-on collision (different size): head contact alone is non-lethal', () 
 
     const dead = resolveAllSnakeCollisions(allSnakes);
 
-    assert.ok(!dead.has('A'), 'Larger Snake A should survive');
-    assert.ok(!dead.has('B'), 'Smaller Snake B should also survive pure head contact');
+    assert.equal(dead.get('A'), snakeB);
+    assert.equal(dead.get('B'), snakeA);
+});
+
+test('Heads crossing between ticks both die even without endpoint overlap', () => {
+    const a = { id: 'a', _prevHeadX: -16, segments: [{ x: 16, y: 0 }] };
+    const b = { id: 'b', _prevHeadX: 16, segments: [{ x: -16, y: 0 }] };
+    const dead = resolveAllSnakeCollisions([{ entity: b }, { entity: a }]);
+    assert.equal(dead.get('a'), b);
+    assert.equal(dead.get('b'), a);
 });
 
 test('Grazing / Turning away: both survive', () => {

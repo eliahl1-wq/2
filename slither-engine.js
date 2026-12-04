@@ -63,7 +63,7 @@ export const SLITHER = {
     minimapRange: 1050,
     minimapThreatRange: 1700,
     selfCollisionSkip: 4,
-    // Slither-style combat: heads are non-lethal; the body core is slightly narrower than the rendered snake.
+    // The lethal body core is slightly narrower than the rendered snake.
     bodyCollisionScale: 0.78,
     // The renderer trails the authoritative server head by roughly one movement
     // step. Pull only the forward-facing edge inward so the nose visually
@@ -1880,11 +1880,7 @@ function checkSnakeCollisions(snake, allSnakes) {
 }
 
 export function resolveAllSnakeCollisions(allSnakes) {
-    const deadSnakes = new Map(); // snakeId -> killerEntity
-    
-    // First phase: collect all hits for each active snake
-    const collisions = new Map(); // snakeId -> { snake, bodyHit: otherEntity, headHit: otherEntity }
-
+    const deadSnakes = new Map();
     const now = Date.now();
 
     for (const { entity: snake } of allSnakes) {
@@ -1896,8 +1892,7 @@ export function resolveAllSnakeCollisions(allSnakes) {
 
         const r = headRadiusForSnake(snake);
 
-        let bodyHit = null;
-        let headHit = null;
+
 
         for (const { entity: other } of allSnakes) {
             if (other.id === snake.id) continue;
@@ -1918,90 +1913,35 @@ export function resolveAllSnakeCollisions(allSnakes) {
             }
 
             if (headHitsSnakeBody(snake, r, other, maxOtherR)) {
-                bodyHit = other;
+                deadSnakes.set(snake.id, other);
+                break;
             }
-            if (bodyHit) {
-                break; // Found body hit, stop checking other snakes for this one
-            }
-        }
-
-        if (bodyHit || headHit) {
-            collisions.set(snake.id, { snake, bodyHit, headHit });
         }
     }
 
-    // Second phase: process collision rules
-    for (const [snakeId, col] of collisions.entries()) {
-        const { snake, bodyHit, headHit } = col;
-
-        // 1. If body hit: snake dies immediately.
-        if (bodyHit) {
-            deadSnakes.set(snakeId, bodyHit);
-            continue;
-        }
-
-        // 2. If head-to-head hit and no body hit:
-        if (headHit) {
-            const other = headHit;
-            const otherCol = collisions.get(other.id);
-
-            // If the other snake also hit a body segment of someone, then the other snake is dead.
-            // In this case, the other snake is the "attacker/loser", so this snake survives.
-            if (otherCol && otherCol.bodyHit) {
-                continue;
-            }
-
-            // Otherwise, we have a head-to-head collision.
-            // Check direction of approach to see who is the active collider.
-            const headA = snake.segments[0];
-            const headB = other.segments[0];
-            if (!headA || !headB) continue;
-
-            const dx = headB.x - headA.x;
-            const dy = headB.y - headA.y;
-
-            // Heading vectors
-            const angleA = snake.angle || 0;
-            const angleB = other.angle || 0;
-            const cosA = Math.cos(angleA);
-            const sinA = Math.sin(angleA);
-            const cosB = Math.cos(angleB);
-            const sinB = Math.sin(angleB);
-
-            // Dot products to determine if they are moving towards each other
-            const dotA = cosA * dx + sinA * dy;
-            const dotB = cosB * (-dx) + sinB * (-dy);
-
-            const A_moving_to_B = dotA > 1e-5;
-            const B_moving_to_A = dotB > 1e-5;
-
-            if (A_moving_to_B && B_moving_to_A) {
-                // True head-on collision. Resolve by balance (size).
-                // Larger snake (by > 10% balance) survives; smaller dies.
-                const balanceA = snake.balance || 1.0;
-                const balanceB = other.balance || 1.0;
-                if (balanceA > balanceB * 1.1) {
-                    // A is larger, B dies (handled when other is processed)
-                    continue;
-                } else if (balanceB > balanceA * 1.1) {
-                    // B is larger, A dies
-                    deadSnakes.set(snakeId, other);
-                } else {
-                    // Similar size, both die
-                    deadSnakes.set(snakeId, other);
-                }
-            } else if (A_moving_to_B) {
-                // Only A is moving towards B (B is moving away or parallel)
-                // A dies, B lives
-                deadSnakes.set(snakeId, other);
-            } else if (B_moving_to_A) {
-                // Only B is moving towards A
-                // A lives (B will die when B is processed)
-                continue;
-            } else {
-                // Both are turning away. Both survive!
-                continue;
-            }
+    // Resolve established-body hits first: a successful cutoff must not turn
+    // into a double death just because the two heads also touched that tick.
+    const bodyDeaths = new Set(deadSnakes.keys());
+    const heads = allSnakes.map(({ entity }) => entity).filter(snake =>
+        snake.segments?.[0] && !(snake.spawnGraceUntil > now) && !bodyDeaths.has(snake.id));
+    for (let i = 0; i < heads.length; i++) {
+        const a = heads[i];
+        const ah = a.segments[0];
+        const ar = headRadiusForSnake(a);
+        for (let j = i + 1; j < heads.length; j++) {
+            const b = heads[j];
+            const bh = b.segments[0];
+            const x = (a._prevHeadX ?? ah.x) - (b._prevHeadX ?? bh.x);
+            const y = (a._prevHeadY ?? ah.y) - (b._prevHeadY ?? bh.y);
+            const dx = ah.x - bh.x - x;
+            const dy = ah.y - bh.y - y;
+            const speedSq = dx * dx + dy * dy;
+            const t = speedSq > 0 ? Math.max(0, Math.min(1, -(x * dx + y * dy) / speedSq)) : 0;
+            const reach = 0.85 * (ar + headRadiusForSnake(b));
+            if ((x + dx * t) ** 2 + (y + dy * t) ** 2 >= reach ** 2) continue;
+            // Pure mutual contact has no size or balance tie-breaker.
+            if (!a.frozen && !a.isStatic && !deadSnakes.has(a.id)) deadSnakes.set(a.id, b);
+            if (!b.frozen && !b.isStatic && !deadSnakes.has(b.id)) deadSnakes.set(b.id, a);
         }
     }
 
