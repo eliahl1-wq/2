@@ -56,7 +56,7 @@ The payout and platform fee are journaled and sent atomically in one transaction
 
 ## Resetting confirmed test-only history
 
-Under **Admin → Wallets → Clash Escrow → Reset Clash test history**, review the match count and amount to unlock, then confirm that the history and funds are owner tests. The one-time dashboard reset only works on the original test window, refuses to proceed if later matches are present, and does not change matchmaking settings. It archives history and unlocks only verified test SOL; it never withdraws funds. Both the frontend and backend must be deployed.
+Under **Admin → Wallets → Clash Escrow → Reset Clash test history**, review the match count then confirm that the history and funds are owner tests. The one-time dashboard reset only works on the original test window, refuses to proceed if later matches are present, and does not change matchmaking settings. It archives history immediately without checking Solana, and blocks the test matches from creating new payouts. The escrow worker separately inspects any existing signatures without rebroadcasting or replacing them, then releases the applicable reservation once safe. No funds are transferred by the reset. Both the frontend and backend must be deployed.
 
 The terminal fallback is for a trusted operator only, after the owner confirms every unarchived Clash Royale match and all unresolved stakes are their own tests. The escrow address and keys stay unchanged.
 

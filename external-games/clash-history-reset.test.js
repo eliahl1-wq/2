@@ -71,7 +71,7 @@ function fixtures(initialRow = ownerMatch) {
         find: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [free, initialRow] }) }) }),
         findOne: async () => initialRow,
         updateOne: async (filter, update) => { writes.push(['release', filter, update]); return { modifiedCount: 1 }; },
-        updateMany: async (filter, update) => { writes.push(['archive', filter, update]); return { modifiedCount: 2 }; },
+        updateMany: async (filter, update) => { writes.push(['archive', filter, update]); return { modifiedCount: filter._id.$in.length }; },
     };
     return {
         writes,
@@ -144,13 +144,15 @@ test('rejects uncertain funding, verified results, alternate custody or a short 
 });
 
 test('dashboard can reset without changing pause state; review is bound to the admin and test window', async () => {
-    const row = { ...ownerMatch, createdAt: new Date('2026-12-03T22:00:00Z') };
+    const row = { ...ownerMatch, createdAt: new Date('2026-12-03T22:00:00Z'),
+        paid: { ...ownerMatch.paid, status: 'processing', decision: 'payout' } };
     const f = fixtures(row);
+    f.setPrior({ signature: 'pending-signed-settlement' });
     let used = false;
     const collection = f.db.collection;
     f.db.collection = name => {
         if (name === 'external_game_control') return {
-            findOne: async () => ({ paused: false, ...(used && { adminClashTestResetAt: new Date(0) }) }),
+            findOne: async () => ({ paused: false, escrowWithdrawalId: 'pending-owner-withdrawal', ...(used && { adminClashTestResetAt: new Date(0) }) }),
             updateOne: async (_query, update) => {
                 assert.deepEqual(update, { $set: { adminClashTestResetAt: new Date(0) } });
                 used = true;
@@ -166,7 +168,9 @@ test('dashboard can reset without changing pause state; review is bound to the a
         return collection(name);
     };
     const admin = { actorId: p1, cutoff: new Date('2026-12-03T23:40:00Z') };
-    const preview = await inspectOrArchive(f.db, {}, null, Date.now, f.payments, admin);
+    const noRPC = new Proxy({}, { get() { throw new Error('Dashboard reset must not query Solana'); } });
+    const preview = await inspectOrArchive(f.db, {}, null, Date.now, noRPC, admin);
+    assert.equal(preview.escrowChecksPending, 1);
     assert.ok(preview.reviewToken);
     assert.equal(f.writes.length, 0);
     await assert.rejects(inspectOrArchive(f.db, {}, preview.reviewToken, Date.now, f.payments, { ...admin, actorId: p2 }), /token changed/);
@@ -174,8 +178,11 @@ test('dashboard can reset without changing pause state; review is bound to the a
     assert.ok(laterThanCutoff.blockers.some(x => x.reason === 'matches_outside_confirmed_test_window'));
     assert.equal(laterThanCutoff.reviewToken, null);
     assert.equal(f.writes.length, 0);
-    const applied = await inspectOrArchive(f.db, {}, preview.reviewToken, () => 0, f.payments, admin);
-    assert.equal(applied.releasedLamports, amountLamports);
+    row.paid.status = 'settlement_review';
+    const applied = await inspectOrArchive(f.db, {}, preview.reviewToken, () => 0, noRPC, admin);
+    assert.equal(applied.escrowChecksPending, 1);
+    assert.equal(applied.releasedLamports, undefined);
+    assert.deepEqual(f.writes[0][2], { $set: { 'paid.resetReconciliation': true, 'paid.nextCheck': new Date(0) } });
     assert.equal(f.writes[2][1].id, p1);
     const repeat = await inspectOrArchive(f.db, {}, null, Date.now, f.payments, admin);
     assert.ok(repeat.blockers.some(x => x.reason === 'test_reset_already_run'));
@@ -204,4 +211,25 @@ test('dashboard route denies non-admins and unconfirmed writes before touching t
         await handle({ externalActor: { id: p1, admin }, body: { phase: 'apply', reviewToken: 'a'.repeat(64) } }, response);
         assert.equal(response.statusCode, expected);
     }
+});
+
+test('archived escrow never resends, releases cancelled internal payouts, and retains in-flight funds', async () => {
+    const { archivedEscrowResolution } = await import('./archived-escrow-resolution.js');
+    const match = { ...ownerMatch, testArchivedAt: new Date(0), paid: { ...ownerMatch.paid,
+        resetReconciliation: true, status: 'processing', decision: 'payout' } };
+    let statusCalls = 0;
+    async function run(status, settlement) {
+        return archivedEscrowResolution({ match, settlement, payments: {
+            inspectSettlementAttempt: async sig => { assert.equal(sig, 'journal-signature'); statusCalls++; return status; },
+            reconcileFunding: async () => assert.fail('known confirmed funding should not be rechecked'),
+        } });
+    }
+    assert.deepEqual(await run(null, null), { status: 'owner_test_reservation_released' });
+    assert.equal(statusCalls, 0);
+    const settlement = { signature: 'journal-signature' };
+    assert.equal(await run('pending', settlement), null);
+    assert.equal(await run('unknown', settlement), null);
+    assert.deepEqual(await run('failed', settlement), { status: 'owner_test_reservation_released' });
+    assert.deepEqual(await run('settled', settlement), { status: 'settled_before_test_reset', signature: 'journal-signature' });
+    assert.equal(statusCalls, 4);
 });

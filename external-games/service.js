@@ -3,6 +3,7 @@ import { createClashRoyaleAdapter, externalError, normalizeTag, parseBattleRule 
 import { canAbortRoom, friendInvite, roomAbortVote, roomChatText } from './room.js';
 import { planClashSettlement } from './sol-settlement-plan.js';
 import { inspectOrArchive } from './clash-history-reset.js';
+import { archivedEscrowResolution } from './archived-escrow-resolution.js';
 
 // This one-time dashboard reset applies only to the owner's original test
 // history, not to production matches played after the owner confirmed it.
@@ -532,7 +533,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             throw externalError(400, 'Choose a decision and describe the review (8–300 characters).');
         }
         return transaction(async (db, opt) => {
-            const match = await db.matches.findOne({ _id: matchId, entry: 'sol' }, opt);
+            const match = await db.matches.findOne({ _id: matchId, entry: 'sol', testArchivedAt: { $exists: false } }, opt);
             if (!match || !sameCustody(match) || match.paid.closed === true) throw blocked();
             if (match.players.some(p => p.id === actor.id)) throw conflict('A participant cannot review their own SOL match.');
             const automatic = automaticPaidDecision(match);
@@ -548,6 +549,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     }
 
     function escrowRecoveryOptions(match) {
+        if (match.testArchivedAt) return { canRecheck: false, verifiedDecision: null };
         const paid = match.paid;
         const terminal = ['completed', 'cancelled', 'expired', 'disputed'].includes(match.state);
         if (!policy.enabled || !paid || !terminal || paid.closed === true || !sameCustody(match)
@@ -609,7 +611,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         if (!payments || !roomPattern.test(matchId)) throw blocked();
         if (confirmation !== 'RETURN MY TEST STAKE TO OWNER VAULT') throw externalError(400, 'Confirmation required.');
         return transaction(async (db, opt) => {
-            const filter = { ...openEscrowMatches(), _id: matchId, 'players.id': actor.id, 'paid.decision': null };
+            const filter = { ...openEscrowMatches(), testArchivedAt: { $exists: false }, _id: matchId, 'players.id': actor.id, 'paid.decision': null };
             const match = await db.matches.findOne(filter, opt);
             if (!match) throw blocked();
             const proof = await ownerTestProof(match, opt);
@@ -670,7 +672,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                 status: await payments.inspectSettlementAttempt?.(record.signature) || 'unknown' };
         }
         return transaction(async (db, opt, settings) => {
-            const filter = { ...openEscrowMatches(), _id: matchId };
+            const filter = { ...openEscrowMatches(), testArchivedAt: { $exists: false }, _id: matchId };
             const match = await db.matches.findOne(filter, opt);
             if (!match) throw blocked();
             if (action === 'refund_original') {
@@ -768,9 +770,9 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
     async function reserveEscrowRefundFee(matchId, escrow, fee) {
         return transaction(async (db, opt, settings) => {
             const open = await db.matches.find({ entry: 'sol', 'paid.escrow': escrow, 'paid.closed': false },
-                { ...opt, projection: { quote: 1, 'paid.funding': 1, 'paid.refundFeeReserved': 1 } }).toArray();
+                { ...opt, projection: { quote: 1, 'paid.funding': 1, testArchivedAt: 1, 'paid.refundFeeReserved': 1 } }).toArray();
             const current = open.find(row => row._id === matchId);
-            if (!current) return false;
+            if (!current || current.testArchivedAt) return false;
             if ((current.paid.refundFeeReserved || 0) >= fee) return true;
             if (settings.escrowWithdrawalId) return false;
             // Count pending debits too: their SOL may already be visible on-chain.
@@ -839,23 +841,16 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         }
         const admin = { actorId: actor.id, cutoff: OWNER_TEST_HISTORY_CUTOFF };
         await prepare();
-        const ownerPayments = {
-            escrowAddress: payments.escrowAddress, platformVault: payments.platformVault,
-            legacyFeePayerAddress: payments.legacyFeePayerAddress,
-            reconcileFunding: attempt => payments.reconcileFunding(attempt, false),
-            escrowBalanceAboveRent: payments.escrowBalanceAboveRent,
-            inspectSettlementAttempt: payments.inspectSettlementAttempt,
-        };
         if (payload?.phase === 'preview') {
             return connection.getClient().withSession(session => session.withTransaction(
-                () => inspectOrArchive(connection.db, session, null, clock, ownerPayments, admin),
+                () => inspectOrArchive(connection.db, session, null, clock, null, admin),
                 { readPreference: 'primary', readConcern: { level: 'snapshot' } }));
         }
         try {
             return await transaction((_db, { session }) =>
-                inspectOrArchive(connection.db, session, payload.reviewToken, clock, ownerPayments, admin));
+                inspectOrArchive(connection.db, session, payload.reviewToken, clock, null, admin));
         } catch (error) {
-            if (error.summary) throw conflict('The test matches or escrow changed. Preview the reset again.');
+            if (error.summary) throw conflict('The test match records changed. Preview the reset again.');
             throw error;
         }
     }
@@ -871,7 +866,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
                     $filter: { input: '$attempts', cond: { $eq: ['$$this.v.state', 'confirmed'] } },
                 } }] } } } },
             ]).toArray(),
-            db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, 'paid.status': 1, 'paid.funding': 1, 'paid.escrow': 1, 'paid.feePayer': 1, 'paid.vault': 1,
+            db.matches.find(openEscrowMatches(), { projection: { players: 1, mode: 1, state: 1, quote: 1, testArchivedAt: 1, 'paid.status': 1, 'paid.funding': 1, 'paid.escrow': 1, 'paid.feePayer': 1, 'paid.vault': 1,
                 'paid.closed': 1, 'paid.decision': 1, 'paid.settlementSignature': 1, 'paid.ownerTestConsent': 1, result: 1, evidence: 1, fingerprint: 1 } })
                 .sort({ updatedAt: -1 }).limit(12).toArray(),
             db.journal.find({ kind: 'owner_withdrawal', escrow: payments.escrowAddress },
@@ -884,11 +879,11 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             liability = await withdrawalLiability(db);
             if (liability !== null) quote = await payments.quoteWithdrawal(randomUUID()).catch(() => null);
         }
-        const ownerProofs = await Promise.all(matches.map(match => ownerTestProof(match)));
+        const ownerProofs = await Promise.all(matches.map(match => match.testArchivedAt ? null : ownerTestProof(match)));
         return { testResetAvailable: policy.enabled && !settings?.adminClashTestResetAt, openCount, heldLamports: totals?.held || 0, pendingWithdrawal: Boolean(settings?.escrowWithdrawalId), availableLamports: quote ? Math.max(0, quote.amount - liability) : null,
             reservedMatchLamports: liability, retainedLamports: quote?.retained ?? null, destination: payments.platformVault,
             matches: matches.map((match, index) => ({ id: match._id, mode: match.mode, state: match.state, status: match.paid.status,
-                stakeLamports: match.quote.stakeLamports,
+                stakeLamports: match.quote.stakeLamports, reconcilingReset: Boolean(match.testArchivedAt),
                 ...escrowRecoveryOptions(match),
                 ...(ownerProofs[index] && { ownerTest: { confirmations: ownerProofs[index].consented.filter(Boolean).length } }),
                 players: match.players.map(({ id, name }) => ({ id, name, funding: match.paid.funding?.[id]?.state || 'unfunded' })) })),
@@ -930,16 +925,37 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         });
     }
 
+    async function reconcileArchivedEscrow(db, now) {
+        if (!payments || !(await db.control.findOne({ _id: 'control' }, { projection: { adminClashTestResetAt: 1 } }))?.adminClashTestResetAt) return;
+        const filter = { entry: 'sol', testArchivedAt: { $exists: true }, 'paid.resetReconciliation': true,
+            'paid.closed': { $ne: true }, 'paid.nextCheck': { $lte: new Date(now) } };
+        const match = await db.matches.findOneAndUpdate(filter, { $set: { 'paid.nextCheck': new Date(now + 20_000) } },
+            { returnDocument: 'after', sort: { 'paid.nextCheck': 1 }, writeConcern: { w: 'majority' } });
+        if (!match?.testArchivedAt || !match.paid?.resetReconciliation || !sameCustody(match)) return;
+        const settlement = await db.journal.findOne({ _id: `clash:${match._id}` },
+            { projection: { signature: 1 }, readConcern: { level: 'majority' } });
+        const resolution = await archivedEscrowResolution({ match, settlement, payments });
+        if (!resolution) return;
+        await transaction(async (db, opt) => {
+            await db.matches.updateOne({ _id: match._id, testArchivedAt: match.testArchivedAt,
+                'paid.resetReconciliation': true, 'paid.closed': { $ne: true } }, {
+                $set: { 'paid.closed': true, 'paid.status': resolution.status, 'paid.reservationReleasedAt': new Date(clock()),
+                    ...(resolution.signature && { 'paid.settlementSignature': resolution.signature }) },
+                $unset: { 'paid.resetReconciliation': '', 'paid.refundFeeReserved': '' },
+            }, opt);
+        });
+    }
+
     async function processPaid(db) {
         if (!payments) return;
         const now = clock();
         // Move the due time atomically. Duplicate work after a lost lease or
         // restart may only resend identical bytes, never generate a new debit.
-        const match = await db.matches.findOneAndUpdate({ entry: 'sol', 'paid.closed': false, 'paid.nextCheck': { $lte: new Date(now) } },
+        const match = await db.matches.findOneAndUpdate({ entry: 'sol', testArchivedAt: { $exists: false }, 'paid.closed': false, 'paid.nextCheck': { $lte: new Date(now) } },
             { $set: { 'paid.nextCheck': new Date(now + 20_000) } },
             { returnDocument: 'after', sort: { 'paid.nextCheck': 1 }, writeConcern: { w: 'majority' } });
         if (!match || !sameCustody(match)) return;
-        const filter = { _id: match._id, 'paid.closed': false };
+        const filter = { _id: match._id, testArchivedAt: { $exists: false }, 'paid.closed': false };
         const canPrepare = row => row?.paid?.autoFund && row.state === 'ready' && row.joined?.length === 2
             && +row.deadline > clock() && !row.abortVotes?.length && !Object.keys(row.paid.funding).length;
         if (canPrepare(match)) {
@@ -1009,12 +1025,23 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
         const record = await worker.prepare({ matchId: current._id, playerIds: current.players.map(p => p.id),
             quote: current.quote, holds, state, result: payingWinner ? { ...current.result, verifiedByBothLogs: true } : null,
             reserveRefundFee: fee => reserveEscrowRefundFee(current._id, current.paid.escrow, fee),
+            // Same control lock as reset: either the durable signature exists
+            // before archive or the worker cannot make it eligible to send.
+            persistAttempt: (key, attempt) => transaction(async (db, opt) => {
+                const live = await db.matches.findOne({ ...filter, 'paid.decision': current.paid.decision ?? null }, opt);
+                if (!live || !sameCustody(live)) return null;
+                return db.journal.findOneAndUpdate({ _id: key }, { $setOnInsert: attempt },
+                    { ...opt, upsert: true, returnDocument: 'after' });
+            }),
             payoutWallets: new Map(attempts.map(a => [a.intent.playerId, ownerTest ? current.paid.ownerTestVault : a.intent.source])), platformVault: current.paid.vault });
         if (record.status === 'refund_fee_buffer_required') {
             await db.matches.updateOne(filter, { $set: { 'paid.status': 'refund_fee_buffer_required' } });
         }
         if (!record._id) return;
-        const update = await worker.reconcile(record._id);
+        const update = await worker.reconcile(record._id, {
+            maySend: async () => Boolean(await db.matches.findOne(filter,
+                { projection: { _id: 1 }, readConcern: { level: 'majority' } })),
+        });
         if (update.status === 'review') {
             await db.matches.updateOne(filter, { $set: { 'paid.status': 'settlement_review' } });
             return;
@@ -1042,6 +1069,7 @@ export function createExternalGames({ connection, User, isAdmin, env = process.e
             });
             if (policy.enabled) await processMatch();
             if (policy.enabled) await processPaid(db);
+            await reconcileArchivedEscrow(db, clock());
             await processEscrowWithdrawal(db);
         } finally { busy = false; }
     }

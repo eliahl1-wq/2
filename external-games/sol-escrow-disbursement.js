@@ -11,7 +11,7 @@ export function createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }
     const escrowPays = escrow.publicKey.equals(feePayer.publicKey);
     const readRecord = key => journal.findOne({ _id: key }, { readConcern: { level: 'majority' } });
 
-    async function prepare({ payoutWallets, platformVault, reserveRefundFee, ...input }) {
+    async function prepare({ payoutWallets, platformVault, reserveRefundFee, persistAttempt, ...input }) {
         const plan = planClashSettlement(input);
         if (plan.status !== 'planned') return plan;
         const transfers = plan.transfers.map(transfer => {
@@ -57,6 +57,10 @@ export function createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }
             signature: bs58.encode(tx.signature), wire: tx.serialize().toString('base64') };
         // Only the transaction that won this durable insert may ever be sent.
         try {
+            if (persistAttempt) {
+                const record = await persistAttempt(key, attempt);
+                return record ? assertSamePlan(record) : { status: 'cancelled' };
+            }
             return assertSamePlan(await journal.findOneAndUpdate({ _id: key }, { $setOnInsert: attempt }, {
                 upsert: true, returnDocument: 'after', writeConcern: { w: 'majority' },
             }));
@@ -66,7 +70,7 @@ export function createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }
         }
     }
 
-    async function reconcile(settlementKey) {
+    async function reconcile(settlementKey, { maySend } = {}) {
         const record = await readRecord(settlementKey);
         if (!record) throw new Error('No signed settlement journal entry.');
         const { signature, lastValidBlockHeight } = record;
@@ -76,6 +80,7 @@ export function createClashEscrowDisbursement({ rpc, journal, escrow, feePayer }
         if (await rpc.getBlockHeight('finalized') > lastValidBlockHeight) return { status: 'review', signature };
         // Never re-sign in this worker, even after expiry; an inconclusive RPC
         // response must not produce a second transfer with a new signature.
+        if (maySend && !await maySend()) return { status: 'pending', signature };
         const returned = await rpc.sendRawTransaction(Buffer.from(record.wire, 'base64'), { preflightCommitment: 'confirmed', maxRetries: 0 });
         if (returned !== signature) throw new Error('RPC returned an unexpected settlement signature.');
         return { status: 'pending', signature };
