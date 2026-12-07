@@ -1,5 +1,4 @@
 import express from 'express';
-import { adminMatchActivity } from './admin-match-activity.js';
 import { cashoutBreakdown } from './cashout-breakdown.js';
 import { createExternalGames } from './external-games/service.js';
 import { createClashPaidRuntime, readClashEscrowAddress, readClashWalletBalances } from './external-games/sol-paid-runtime.js';
@@ -7295,41 +7294,6 @@ async function getAdminOverviewAnalytics(requestedDays) {
         })),
     };
 }
-
-app.get('/api/admin/dashboard/match-activity', authenticateAdmin, async (req, res) => {
-    try {
-        const days = ADMIN_OVERVIEW_RANGES.has(Number(req.query.days)) ? Number(req.query.days) : 30;
-        const since = new Date();
-        since.setUTCHours(0, 0, 0, 0);
-        since.setUTCDate(since.getUTCDate() - (days - 1));
-        const liveBattleRoyale = getActiveBRMatchesRaw().map(room => ({ ...room,
-            personalFreePlay: room.personalFreePlay || DEV_FREE_PLAY }));
-        const [clash, battleRoyale] = await Promise.all([
-            mongoose.connection.db.collection('external_game_matches').find({
-                provider: 'clash-royale', practice: { $ne: true }, testArchivedAt: { $exists: false },
-                $or: [{ createdAt: { $gte: since } }, { 'result.battleAt': { $gte: since } }],
-            }, { projection: { mode: 1, entry: 1, state: 1, createdAt: 1, opensAt: 1, 'players.id': 1, 'players.name': 1,
-                'result.battleAt': 1, 'result.verifiedAt': 1, 'result.winnerId': 1 } }).sort({ createdAt: -1 }).limit(12).toArray(),
-            Transaction.aggregate([
-                { $match: { status: 'confirmed', createdAt: { $gte: since }, userId: { $ne: null },
-                    'meta.matchId': { $type: 'string' }, 'meta.variant': { $in: ['agar', 'slither', 'surviv'] },
-                    'meta.reason': { $in: ['BR Eliminated', 'BR Victory'] } } },
-                { $group: { _id: '$meta.matchId', at: { $max: '$createdAt' }, variant: { $first: '$meta.variant' },
-                    simulated: { $max: { $cond: ['$meta.simulated', true, false] } },
-                    players: { $addToSet: '$userId' },
-                    winnerId: { $max: { $cond: [{ $eq: ['$meta.reason', 'BR Victory'] }, '$userId', null] } } } },
-                { $sort: { at: -1 } }, { $limit: 12 },
-            ]),
-        ]);
-        const ids = [...new Set([...clash.flatMap(room => room.players?.map(player => player.id) || []),
-            ...battleRoyale.flatMap(room => room.players)].map(String).filter(id => /^[a-f0-9]{24}$/i.test(id)))];
-        const users = await User.find({ _id: { $in: ids } }).select('username').lean();
-        res.json(adminMatchActivity({ clash, battleRoyale, liveBattleRoyale, usernames: new Map(users.map(user => [String(user._id), user.username])) }));
-    } catch (error) {
-        console.error('Admin match activity:', error.message);
-        res.status(503).json({ message: 'Match activity could not be loaded.' });
-    }
-});
 
 app.get('/api/admin/dashboard/overview', authenticateAdmin, async (req, res) => {
     try {
