@@ -7,7 +7,7 @@ import { getSurvivEconomy } from './economy.js';
 import { gameChatPlayerName, recordGameChat } from './game-social.js';
 import { demoNormalBotProfile, maintainDemoBots, usesDemoBots } from './demo-bots.js';
 import { directionalWarnings } from './directional-warnings.js';
-import { getArenaResetZone, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
+import { getArenaResetZone, RESET_ZONE_DURATION_MS, isInsideSpawnZone, sampleZoneSpawn } from './arena-reset-zone.js';
 import { SURVIV_STANDARD_FIREARM_IDS, SURVIV_WEAPONS } from './surviv-weapons.js';
 import { collectSurvivCombatEvents, recordSurvivBulletImpact, recordSurvivCombatEvent } from './surviv-combat-presentation.js';
 import { advanceBouncingBody, sweepCircleCircle, sweepCircleRect } from './surviv-physics.js';
@@ -7035,16 +7035,18 @@ export function applySurvivFireInput(entity, shooting, firePressId) {
 
 function pickSurvivSpawn(room) {
     const spawnPoints = Array.isArray(room.spawnPoints) ? room.spawnPoints : [];
-    const closingZone = !room.isBattleRoyale && Number.isFinite(room.resetAt) ? getSurvivZone(room.resetAt) : null;
+    const closingZone = !room.isBattleRoyale && !room.isSandbox && Number.isFinite(room.resetAt)
+        ? getSurvivZone(Number.isFinite(room.arenaDurationMs) ? room.startTime + room.arenaDurationMs : room.resetAt) : null;
     if (closingZone?.progress > 0) {
-        const radius = Math.max(0, closingZone.radius - 90);
-        const safePoints = spawnPoints.filter(p => Math.hypot(p.x, p.y) <= radius);
-        for (let i = 0; i < 240 && !closingZone.fullyClosed; i++) {
-            const angle = Math.random() * Math.PI * 2;
-            const distance = radius * Math.sqrt(Math.random());
-            const point = i < safePoints.length ? safePoints[i] : { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance };
+        const margin = 90;
+        if (!isInsideSpawnZone(closingZone, closingZone.x, closingZone.y, margin)) return null;
+        const safePoints = spawnPoints.filter(p => isInsideSpawnZone(closingZone, p.x, p.y, margin));
+        const offset = Math.floor(Math.random() * safePoints.length);
+        const active = [...room.players, ...room.bots];
+        for (let i = 0; i < 240; i++) {
+            const point = i < safePoints.length ? safePoints[(i + offset) % safePoints.length] : sampleZoneSpawn(closingZone, margin);
             if (!isSurvivSpawnPositionSafe(room, point.x, point.y, SURVIV.playerRadius + 10)) continue;
-            if ([...room.players, ...room.bots].every(p => Math.hypot(p.x - point.x, p.y - point.y) > 140)) return { x: point.x, y: point.y };
+            if (active.every(p => Math.hypot(p.x - point.x, p.y - point.y) > 140)) return { x: point.x, y: point.y };
         }
         return null;
     }

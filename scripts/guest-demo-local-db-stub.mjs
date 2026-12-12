@@ -8,6 +8,18 @@ import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 if (process.env.ARENIFI_GUEST_DEMO_TEST !== '1') throw new Error('Local guest-demo test only.');
+// IPC clock control is only available to a parent process using this
+// isolated fixture, never via a production API or socket event.
+if (process.send) {
+    const realNow = Date.now;
+    let offsetMs = 0;
+    Date.now = () => realNow() + offsetMs;
+    process.on('message', message => {
+        if (message?.type !== 'fixture-clock-offset' || !Number.isSafeInteger(message.ms) || message.ms < 0) return;
+        offsetMs = message.ms;
+        process.send({ type: 'fixture-clock-set' });
+    });
+}
 for (const name of Object.keys(process.env)) {
     if (/^(SOLANA|HOUSE_|BR_HOUSE|OWNER_|MONGO|RAILWAY|JWT|GOOGLE|MAIL_|SMTP|PINATA|JUPITER|RESEND)/i.test(name)) delete process.env[name];
 }

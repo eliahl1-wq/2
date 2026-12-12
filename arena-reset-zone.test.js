@@ -1,10 +1,48 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyAgarResetZone, getArenaResetZone, isResetZoneLethal, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
+import { applyAgarResetZone, getArenaResetZone, isResetZoneLethal, RESET_ZONE_DURATION_MS,
+    getArenaEntryWindow, ARENA_ENTRY_CLOSE_MS, isInsideSpawnZone, pickRectangularArenaSpawn } from './arena-reset-zone.js';
 import { createSurvivPlayer, getSurvivZone, processSurvivRoom } from './surviv-engine.js';
-import { createSegments, getCompetitiveZone, processCompetitiveSlitherRoom, processSlitherRoom } from './slither-engine.js';
+import { createSegments, getCompetitiveZone, processCompetitiveSlitherRoom, processSlitherRoom, SLITHER, COMPETITIVE_SLITHER,
+    createSlitherPlayer, createCompetitiveSlitherPlayer, addSlitherBots } from './slither-engine.js';
 import { directionalWarnings } from './directional-warnings.js';
 const io={to:()=>({emit(){}})};
+
+test('new entries lock at the cutoff and reopen on the next arena clock', () => {
+    const resetAt = 2_000_000;
+    const cutoff = resetAt - ARENA_ENTRY_CLOSE_MS;
+    assert.deepEqual(getArenaEntryWindow(resetAt, cutoff - 1), { closed: false, closesInMs: 1, resetsInMs: ARENA_ENTRY_CLOSE_MS + 1 });
+    assert.equal(getArenaEntryWindow(resetAt, cutoff).closed, true);
+    assert.equal(getArenaEntryWindow(resetAt, resetAt + 500).closed, true);
+    assert.equal(getArenaEntryWindow(resetAt + 10_800_000, resetAt + 500).closed, false);
+    assert.equal(getArenaEntryWindow(resetAt + 10_800_000, resetAt + 500, true).closed, true);
+    assert.equal(getArenaEntryWindow(30_000, 20_000, false, 30_000).closed, false);
+});
+
+test('Agar spawn respects a non-origin zone, map bounds, and the complete cell radius', () => {
+    const zone = { cx: 3000, cy: 3000, radius: 300 };
+    const spawn = pickRectangularArenaSpawn(6000, 6000, 42, zone, () => .999);
+    assert.ok(isInsideSpawnZone(zone, spawn.x, spawn.y, 42));
+    assert.equal(pickRectangularArenaSpawn(6000, 6000, 42, { ...zone, radius: 42 }), null);
+});
+
+for (const competitive of [false, true]) test(`${competitive ? 'competitive' : 'normal'} Slither spawns the full snake inside its live circle`, t => {
+    const now = 2_000_000;
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(Math, 'random', () => .9999);
+    const room = { entryFeeUsd: 5, players: [], slitherBots: [], resetAt: now + 130_000, aiBudgetBalance: 5 };
+    const create = competitive ? createCompetitiveSlitherPlayer : createSlitherPlayer;
+    const player = create('p', 'p', 'P', '#fff', room);
+    const zone = getArenaResetZone(room.resetAt, now, { radius: (competitive ? COMPETITIVE_SLITHER : SLITHER).worldHalf });
+    assert.ok(player.segments.every(segment => isInsideSpawnZone(zone, segment.x, segment.y, 10)));
+    room.resetAt = now;
+    assert.throws(() => create('p2', 'p2', 'P2', '#fff', room), /No safe spawn/);
+    if (!competitive) {
+        addSlitherBots(room, 1, 1);
+        assert.equal(room.slitherBots.length, 0);
+        assert.equal(room.aiBudgetBalance, 5);
+    }
+});
 test('normal reset zone starts ten minutes before reset and is fully lethal before maintenance',()=>{
     const reset=2000000;
     const start=getArenaResetZone(reset,reset-RESET_ZONE_DURATION_MS,{radius:500});

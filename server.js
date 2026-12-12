@@ -6,7 +6,8 @@ import { describeWalletMovement } from './admin-wallet-activity.js';
 import { queueAdminFood } from './admin-food-pool.js';
 import { resolveSignatureSkin, applyValidatedSlitherSkin } from './signature-skins.js';
 import { applySurvivInputPayload } from './surviv-input.js';
-import { applyAgarResetZone, getArenaResetZone } from './arena-reset-zone.js';
+import { applyAgarResetZone, getArenaResetZone, getArenaEntryWindow, pickRectangularArenaSpawn,
+    ARENA_ENTRY_CLOSED_MESSAGE, NO_SAFE_SPAWN_MESSAGE, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
 import { directionalWarnings } from './directional-warnings.js';
 import { createAntiCheatSession } from './anti-cheat.js';
 import mongoose from 'mongoose';
@@ -1456,6 +1457,7 @@ function createArenaRoom(entryFeeUsd) {
         botCashoutUsd: 0,
         sessionPlayerCashoutUsd: 0,
         startTime: GLOBAL_ARENA_START,
+        arenaDurationMs: c.roomDuration,
         isResetting: false,
         qt: new QuadTree(new Rectangle(c.worldWidth / 2, c.worldHeight / 2, c.worldWidth / 2, c.worldHeight / 2), 4),
         lastHumanTime: Date.now(),
@@ -1512,6 +1514,7 @@ function createCompetitiveSlitherRoom(entryFeeUsd) {
         slitherFood: [],
         sessionPlayerCashoutUsd: 0,
         startTime: GLOBAL_ARENA_START,
+        arenaDurationMs: c.roomDuration,
         isResetting: false,
     };
 }
@@ -3929,6 +3932,7 @@ function sendReadiness(req, res) {
         status: ready ? 'ready' : 'updating',
         dependencies,
         release: publicReleaseState(),
+        arenaEntry: getCurrentArenaEntryWindow(),
         version: currentReleaseSha(),
         ts: Date.now(),
     });
@@ -12168,9 +12172,24 @@ function calculateAgarPlayerCellRadius(player, cell) {
     );
 }
 
-function createAgarPlayer(id, mongoId, username, skinColor, room, startMass, startDollars) {
-    const spawnX = Math.random() * c.worldWidth;
-    const spawnY = Math.random() * c.worldHeight;
+function getAgarSpawnZone(room) {
+    if (room.isBattleRoyale) return room.zone;
+    if (room.isSandbox || room.isTournament) return null;
+    const zone = getArenaResetZone(room.startTime + c.roomDuration, Date.now(), {
+        cx: c.worldWidth / 2, cy: c.worldHeight / 2, radius: Math.hypot(c.worldWidth, c.worldHeight) / 2,
+    });
+    return zone?.progress > 0 ? zone : null;
+}
+
+function pickAgarSpawn(room, radius) {
+    return pickRectangularArenaSpawn(c.worldWidth, c.worldHeight, radius, getAgarSpawnZone(room));
+}
+
+function createAgarPlayer(id, mongoId, username, skinColor, room, startMass, startDollars, spawn = null) {
+    const radius = calculateCellRadius(startMass, startMass, 1, startMass);
+    spawn ??= pickAgarSpawn(room, radius);
+    if (!spawn) throw new Error(NO_SAFE_SPAWN_MESSAGE);
+    const { x: spawnX, y: spawnY } = spawn;
     let color;
     if (skinColor === 'random') {
         color = { fill: 'rainbow', border: 'rainbow' };
@@ -12216,7 +12235,7 @@ function createAgarPlayer(id, mongoId, username, skinColor, room, startMass, sta
             x: spawnX,
             y: spawnY,
             balance: startMass,
-            radius: calculateCellRadius(startMass, startMass, 1, startMass),
+            radius,
             vx: 0,
             vy: 0,
             lastSplit: Date.now(),
@@ -12399,6 +12418,21 @@ function isArenaResetting() {
         || survivRooms.some(r => r.isResetting);
 }
 
+function getCurrentArenaEntryWindow() {
+    return getArenaEntryWindow(GLOBAL_ARENA_START + c.roomDuration, Date.now(), isArenaResetting(), c.roomDuration);
+}
+
+function requireNewArenaEntry() {
+    if (getCurrentArenaEntryWindow().closed) throw new Error(ARENA_ENTRY_CLOSED_MESSAGE);
+    if (isNewGameJoinLocked()) throw new Error('New game entries are temporarily locked while active matches finish.');
+    return GLOBAL_ARENA_START;
+}
+
+function requireSameArenaSession(startedAt) {
+    // Reset drains already admitted entries before clearing their room.
+    if (startedAt !== GLOBAL_ARENA_START) throw new Error(ARENA_ENTRY_CLOSED_MESSAGE);
+}
+
 function capAiBudget(room) {
     const max = getMaxAiBudgetForRoom(room);
     if (room.aiBudgetBalance > max) {
@@ -12434,6 +12468,9 @@ function addBots(room, n, botStake = null) {
         ? requestedCount
         : Math.min(requestedCount, Math.floor(room.aiBudgetBalance / botCost));
     for (let i = 0; i < spawnCount; i++) {
+        const radius = calculateCellRadius(startMass, startMass, 1, startMass);
+        const spawn = pickAgarSpawn(room, radius);
+        if (!spawn) break;
         const id = 'bot_' + Math.random().toString(36).substr(2, 5);
         if (!isRewardFunded) room.aiBudgetBalance -= botCost;
         room.bots.push({
@@ -12452,11 +12489,11 @@ function addBots(room, n, botStake = null) {
             lastTargetUpdate: 0,
             cells: [{
                 id: Math.random().toString(36).substr(2, 9),
-                x: Math.random() * c.worldWidth,
-                y: Math.random() * c.worldHeight,
+                x: spawn.x,
+                y: spawn.y,
 
                 balance: startMass,
-                radius: calculateCellRadius(startMass, startMass, 1, startMass),
+                radius,
             }],
         });
     }
@@ -12472,23 +12509,16 @@ function maintainNormalDemoBots(room, mode, bots, resetTime) {
     maintainDemoBots(room, mode, bots, slot => {
         const economy = getEconomy(room.entryFeeUsd);
         const { dollars, massRatio } = demoNormalBotProfile(economy.playerStartBalance);
-        const nextCoordinate = zone?.progress > 0 ? () => {
-            const angle = Math.random() * Math.PI * 2;
-            const r = Math.sqrt(Math.random()) * zone.radius * 0.78;
-            return { x: zone.cx + r * Math.cos(angle), y: zone.cy + r * Math.sin(angle) };
-        } : undefined;
         if (slither) {
-            const bot = createSlitherBot(room, dollars, { massRatio, nextCoordinate });
+            const bot = createSlitherBot(room, dollars, { massRatio });
+            if (!bot) return null;
             bots.push(bot);
             return bot;
         }
-        const bot = createAgarPlayer('demo_bot_' + randomUUID(), null, ' ', null, room,
-            economy.massStartBalance * massRatio, dollars);
-        if (nextCoordinate) {
-            const position = nextCoordinate();
-            bot.x = bot.cells[0].x = Math.max(0, Math.min(c.worldWidth, position.x));
-            bot.y = bot.cells[0].y = Math.max(0, Math.min(c.worldHeight, position.y));
-        }
+        const mass = economy.massStartBalance * massRatio;
+        const spawn = pickAgarSpawn(room, calculateCellRadius(mass, mass, 1, mass));
+        if (!spawn) return null;
+        const bot = createAgarPlayer('demo_bot_' + randomUUID(), null, ' ', null, room, mass, dollars, spawn);
         Object.assign(bot, { isBot: true, botStake: dollars, targetX: bot.x, targetY: bot.y });
         bots.push(bot);
         return bot;
@@ -13280,9 +13310,10 @@ io.on('connection', (socket) => {
             }
             const rejoin = previous?.player.mode === mode;
             if (payload.resumeOnly && !rejoin) throw new Error('Your previous demo ended. Return to the lobby to play again.');
-            if (!rejoin && isNewGameJoinLocked()) throw new Error('New entries are temporarily paused. Try again shortly.');
+            if (!rejoin) requireNewArenaEntry();
             const room = rejoin ? previous.room : await getPublicFreePlayRoom(mode);
             if (!socket.connected) return;
+            if (!rejoin) requireNewArenaEntry();
             if (!isGuestDemoRoom(room) || isArenaResetting() || room.isResetting || (!rejoin && isNewGameJoinLocked())) {
                 throw new Error('The demo arena is temporarily unavailable.');
             }
@@ -13470,10 +13501,6 @@ io.on('connection', (socket) => {
                 const entryFeeUsd = sessionFreePlay
                     ? getPublicFreePlayEntryFee('competitive-slither')
                     : normalizeCompetitiveEntryFee(rawEntryFee);
-                const room = sessionFreePlay
-                    ? await getPublicFreePlayRoom('competitive-slither')
-                    : getCompetitiveSlitherRoom(entryFeeUsd);
-                removeCompetitiveSpectatorsForUser(room, userKey);
                 const existing = findPlayerInArena(userKey);
                 if (existing) {
                     if (!existing.room.isCompetitiveSlither) {
@@ -13488,6 +13515,11 @@ io.on('connection', (socket) => {
 
                 const existingPlayer = existing?.player ?? null;
                 requireResumeTarget(resumeOnly, existingPlayer);
+                if (!existingPlayer) requireNewArenaEntry();
+                const room = existing?.room ?? (sessionFreePlay
+                    ? await getPublicFreePlayRoom('competitive-slither')
+                    : getCompetitiveSlitherRoom(entryFeeUsd));
+                removeCompetitiveSpectatorsForUser(room, userKey);
                 if (existingPlayer) {
                     const oldSocketId = existingPlayer.id;
                     const oldSocket = io.sockets.sockets.get(oldSocketId);
@@ -13522,11 +13554,7 @@ io.on('connection', (socket) => {
                     return;
                 }
 
-                if (isNewGameJoinLocked()) {
-                    socket.emit('error', 'New game entries are temporarily locked while active matches finish.');
-                    return;
-                }
-
+                let entryEpoch = requireNewArenaEntry();
                 const entrySolPriceUsd = freePlay ? SOL_PRICE_USD : await getSettlementSolPrice();
                 const entryFeeInSol = entryFeeUsd / entrySolPriceUsd;
 
@@ -13544,6 +13572,7 @@ io.on('connection', (socket) => {
                         socket.emit('error', `Insufficient SOL for $${entryFeeUsd} entry plus the Solana account reserve. Deposit a little extra SOL and try again.`);
                         return;
                     }
+                    entryEpoch = requireNewArenaEntry();
                     try {
                         reportJoinProgress('Confirming your entry on Solana…');
                         const userKeypair = solanaWeb3.Keypair.fromSecretKey(decryptWalletSecret(user.depositSecret));
@@ -13575,6 +13604,7 @@ io.on('connection', (socket) => {
                         return;
                     }
                 } else {
+                    entryEpoch = requireNewArenaEntry();
                     if (DEV_FREE_PLAY) {
                         user.balance = Math.max(0, user.balance - entryFeeInSol);
                         await user.save();
@@ -13597,6 +13627,7 @@ io.on('connection', (socket) => {
                     status: 'confirmed',
                 });
 
+                requireSameArenaSession(entryEpoch);
                 socket.roomId = room.id;
                 const newPlayer = createCompetitiveSlitherPlayer(
                     socket.id,
@@ -13708,11 +13739,7 @@ io.on('connection', (socket) => {
                     return;
                 }
 
-                if (isNewGameJoinLocked()) {
-                    socket.emit('error', 'New game entries are temporarily locked while active matches finish.');
-                    return;
-                }
-
+                let entryEpoch = requireNewArenaEntry();
                 const entrySolPriceUsd = (freePlay || useAdminFreeSurvivEntry)
                     ? SOL_PRICE_USD
                     : await getSettlementSolPrice();
@@ -13732,6 +13759,7 @@ io.on('connection', (socket) => {
                         socket.emit('error', `Insufficient SOL for $${entryFeeUsd} entry plus the Solana account reserve. Deposit a little extra SOL and try again.`);
                         return;
                     }
+                    entryEpoch = requireNewArenaEntry();
                     try {
                         reportJoinProgress('Confirming your entry on Solana…');
                         const userKeypair = solanaWeb3.Keypair.fromSecretKey(decryptWalletSecret(user.depositSecret));
@@ -13763,8 +13791,10 @@ io.on('connection', (socket) => {
                         return;
                     }
                 } else if (useAdminFreeSurvivEntry) {
+                    entryEpoch = requireNewArenaEntry();
                     console.log(`ADMIN FREE SURVIV: ${user.username} joined public $${entryFeeUsd} Surviv with $0 funding`);
                 } else {
+                    entryEpoch = requireNewArenaEntry();
                     if (DEV_FREE_PLAY) {
                         user.balance = Math.max(0, user.balance - entryFeeInSol);
                         await user.save();
@@ -13794,6 +13824,7 @@ io.on('connection', (socket) => {
                     // returns an Agar-style { fill, border } object, which Canvas ignores.
                     ? util.randomSlitherColor()
                     : (validatedSkinColor || util.randomSlitherColor());
+                requireSameArenaSession(entryEpoch);
                 const newPlayer = createSurvivPlayer(
                     socket.id,
                     user._id,
@@ -13885,10 +13916,7 @@ io.on('connection', (socket) => {
                 ? getAdminNormalEntryFunding(entryFeeUsd)
                 : null;
 
-            if (!existing && isNewGameJoinLocked()) {
-                socket.emit('error', 'New game entries are temporarily locked while active matches finish.');
-                return;
-            }
+            if (!existing) requireNewArenaEntry();
 
             if (isFreeTicketPlay && !existing) {
                 // First time joining with a free ticket
@@ -13927,19 +13955,9 @@ io.on('connection', (socket) => {
                 : (isFreeTicketPlay ? rooms.find(r => r.id === 'arena-free-ticket') : getRoomForEntry(entryFeeUsd)));
             const existingPlayer = switchingNormalMode ? null : (existing?.player ?? null);
             requireResumeTarget(resumeOnly, existingPlayer);
-            let switchedDollarBalance = null;
-            if (switchingNormalMode) {
-                const oldPlayer = existing.player;
-                switchedDollarBalance = oldPlayer.dollarBalance ?? oldPlayer.balance ?? null;
-                if (oldPlayer.mode === 'slither') flushSlitherBoostReserve(room, oldPlayer);
-                if (oldPlayer.removeTimeout) clearTimeout(oldPlayer.removeTimeout);
-                const oldSocket = io.sockets.sockets.get(oldPlayer.id);
-                if (oldSocket?.connected && oldSocket.id !== socket.id) {
-                    oldSocket.emit('forcedDisconnect');
-                }
-                room.players = room.players.filter(p => p.mongoId?.toString() !== userKey);
-                socket.emit('modeSwitched', { from: existingMode, to: gameMode });
-            }
+            const switchedDollarBalance = switchingNormalMode
+                ? (existing.player.dollarBalance ?? existing.player.balance ?? null)
+                : null;
 
             if (existingPlayer) {
                 const oldSocketId = existingPlayer.id;
@@ -13979,6 +13997,7 @@ io.on('connection', (socket) => {
             }
 
             // FINANCIAL: Check SOL balance for entry fee
+            let entryEpoch = requireNewArenaEntry();
             const entrySolPriceUsd = (!switchingNormalMode && !freePlay && !isFreeTicketPlay)
                 ? await getSettlementSolPrice()
                 : SOL_PRICE_USD;
@@ -13996,6 +14015,7 @@ io.on('connection', (socket) => {
                     getSystemAccountRentLamports(),
                     connection.getLatestBlockhash('confirmed'),
                 ]);
+                entryEpoch = requireNewArenaEntry();
                 const requiredLamports = feeLamports + 15000 + rentLamports;
                 if (currentLamports < requiredLamports) {
                     socket.emit('error', `Insufficient SOL for $${paidEntryUsd.toFixed(2)}${adminStartingBalanceOnly ? ' admin starting balance' : ` entry`} plus the Solana account reserve. Deposit a little extra SOL and try again.`);
@@ -14046,6 +14066,8 @@ io.on('connection', (socket) => {
             }
 
             // Log Join
+            requireSameArenaSession(entryEpoch);
+            if (isFreeTicketPlay || switchingNormalMode) requireNewArenaEntry();
             if (!switchingNormalMode) {
                 if (isFreeTicketPlay) {
                     // Atomically consume the ticket across every server instance.
@@ -14273,6 +14295,7 @@ io.on('connection', (socket) => {
 
             const startMass = economy.massStartBalance;
             const startDollars = switchedDollarBalance ?? economy.playerStartBalance;
+            requireSameArenaSession(entryEpoch);
             let newPlayer;
 
             if (gameMode === 'slither') {
@@ -14314,6 +14337,15 @@ io.on('connection', (socket) => {
             newPlayer.gameSessionId = gameSessionId;
             newPlayer.adminStartingBalanceOnly = adminStartingBalanceOnly;
 
+            if (switchingNormalMode) {
+                const oldPlayer = existing.player;
+                if (oldPlayer.mode === 'slither') flushSlitherBoostReserve(room, oldPlayer);
+                if (oldPlayer.removeTimeout) clearTimeout(oldPlayer.removeTimeout);
+                const oldSocket = io.sockets.sockets.get(oldPlayer.id);
+                if (oldSocket?.connected && oldSocket.id !== socket.id) oldSocket.emit('forcedDisconnect');
+                room.players = room.players.filter(p => p !== oldPlayer);
+                socket.emit('modeSwitched', { from: existingMode, to: gameMode });
+            }
             // Race guard: another join may have completed while we awaited payment
             const raced = room.players.find(p => p.mongoId?.toString() === userKey);
             if (raced) {
@@ -14481,6 +14513,12 @@ io.on('connection', (socket) => {
             const isSurviv = room.isSurviv;
             const isCompSlither = room.isCompetitiveSlither;
             const isSlither = isCompSlither || mode === 'slither' || (p && p.mode === 'slither') || room.id.includes('slither');
+            // This manual spawn places bots near the requesting player. Don't
+            // use that placement while a live danger zone can cover the target.
+            if (room.sandboxZone || room.zone?.radius != null || (!room.isSandbox && !room.isTournament &&
+                Date.now() >= room.startTime + c.roomDuration - RESET_ZONE_DURATION_MS)) {
+                return reply({ ok: false, message: 'Manual bot spawning is unavailable while the zone is closing.' });
+            }
             const stake = botStakeForRoom(room);
             const startMass = getEconomy(room.entryFeeUsd ?? 0.10).massStartBalance;
 

@@ -16,6 +16,8 @@ import {
 import { getFundedBotSpawnCount } from './funded-bots.js';
 import { advanceDemoBotCashout, DEMO_AMBIENT_FOOD_MULTIPLIER, isManagedDemoBot, usesDemoBots } from './demo-bots.js';
 import { ageDemoDeathFood, demoDeathPelletCount, demoDropExpiry } from './demo-food.js';
+import { getArenaResetZone, isResetZoneLethal, RESET_ZONE_DURATION_MS, sampleZoneSpawn,
+    isInsideSpawnZone, NO_SAFE_SPAWN_MESSAGE } from './arena-reset-zone.js';
 
 export const SLITHER = {
     // A 2400-radius circle is approximately half the playable area of the old
@@ -303,6 +305,20 @@ export function isSpawnClear(room, x, y, minDist = 200) {
     return true;
 }
 
+function slitherSpawnGenerator(room, mass, worldHalf, base) {
+    const resetAt = Number.isFinite(room.arenaDurationMs)
+        ? room.startTime + room.arenaDurationMs : room.resetAt;
+    const zone = room.isSandbox ? room.sandboxZone : (room.isTournament || room.isBattleRoyale
+        ? null : getArenaResetZone(resetAt, Date.now(), { radius: worldHalf }));
+    if (!zone || (zone.resetZone && zone.progress <= 0)) return base;
+    // Keep the entire initial trail and head inside the safe circle,
+    // regardless of the initial facing direction.
+    const margin = (balanceToSegmentCount(mass) - 1) * segmentSpacingForBalance(mass)
+        + headRadiusForBalance(mass) + 18;
+    if (!isInsideSpawnZone(zone, zone.cx ?? zone.x, zone.cy ?? zone.y, margin)) return null;
+    return () => sampleZoneSpawn(zone, margin);
+}
+
 export function pickSlitherSpawn(room, nextCoordinate = () => randomCoordInRoom(room)) {
     let bestX = 0;
     let bestY = 0;
@@ -422,11 +438,13 @@ export function syncBRSlitherFood(room, playerCount) {
 }
 
 export function createSlitherBot(room, botBalance = SLITHER.botStartBalance, demo = null) {
-    const { x, y } = pickSlitherSpawn(room, demo?.nextCoordinate);
     const baselineMass = getEconomy(room.entryFeeUsd ?? DEFAULT_ENTRY_FEE).massStartBalance;
     // Slither's segment curve floors at player spawn size. Spread the demo
     // profiles over that floor and the first few growth steps.
     const startMass = baselineMass * (demo ? 1 + Math.max(0, demo.massRatio - 0.72) * 0.52 : 1);
+    const coordinate = slitherSpawnGenerator(room, startMass, SLITHER.worldHalf, demo?.nextCoordinate || (() => randomCoordInRoom(room)));
+    if (!coordinate) return null;
+    const { x, y } = pickSlitherSpawn(room, coordinate);
     const angle = Math.random() * Math.PI * 2;
     return {
         id: 'slither_bot_' + randId(),
@@ -459,8 +477,9 @@ export function addSlitherBots(room, n, botStake = SLITHER.botStartBalance) {
         ? requestedCount
         : Math.min(requestedCount, Math.floor(room.aiBudgetBalance / botStake));
     for (let i = 0; i < spawnCount; i++) {
-        if (!isRewardFunded) room.aiBudgetBalance -= botStake;
         const bot = createSlitherBot(room, botStake);
+        if (!bot) break;
+        if (!isRewardFunded) room.aiBudgetBalance -= botStake;
         bot.freeTicketRewardFunded = isRewardFunded;
         room.slitherBots.push(bot);
     }
@@ -2770,7 +2789,9 @@ export function broadcastSlitherState(room, io, slitherLeaderboard, meta) {
 }
 
 export function createSlitherPlayer(socketId, mongoId, username, color, room, startMass = 1.0, dollarStart = 1.0) {
-    const { x, y } = pickSlitherSpawn(room);
+    const coordinate = slitherSpawnGenerator(room, startMass, SLITHER.worldHalf, () => randomCoordInRoom(room));
+    if (!coordinate) throw new Error(NO_SAFE_SPAWN_MESSAGE);
+    const { x, y } = pickSlitherSpawn(room, coordinate);
     const balance = startMass;
     const angle = Math.random() * Math.PI * 2;
     return {
@@ -3177,7 +3198,9 @@ export function syncCompetitiveSlitherFood(room, playerCount) {
 export function createCompetitiveSlitherPlayer(socketId, mongoId, username, color, room) {
     const eco = getCompetitiveEconomy(room.entryFeeUsd);
     const startMass = eco.playerStartBalance;
-    const { x, y } = pickCompetitiveSpawn(room);
+    const coordinate = slitherSpawnGenerator(room, startMass, COMPETITIVE_SLITHER.worldHalf, randomCompetitiveSpawnCoord);
+    if (!coordinate) throw new Error(NO_SAFE_SPAWN_MESSAGE);
+    const { x, y } = pickCompetitiveSpawn(room, coordinate);
     const angle = Math.random() * Math.PI * 2;
     return {
         id: socketId,
@@ -3442,5 +3465,4 @@ export function broadcastCompetitiveSlitherState(room, io, leaderboard, meta) {
         });
     });
 }
-import { getArenaResetZone, isResetZoneLethal, RESET_ZONE_DURATION_MS } from './arena-reset-zone.js';
 import { directionalWarnings } from './directional-warnings.js';

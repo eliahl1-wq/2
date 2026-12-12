@@ -1,4 +1,42 @@
 export const RESET_ZONE_DURATION_MS = 10 * 60 * 1000;
+export const ARENA_ENTRY_CLOSE_MS = 2 * 60 * 1000;
+export const ARENA_ENTRY_CLOSED_MESSAGE = 'New entries are closed for the arena reset. Try again after the reset.';
+export const NO_SAFE_SPAWN_MESSAGE = 'No safe spawn remains inside the closing zone. Please wait for the reset.';
+
+export function getArenaEntryWindow(resetAt, now = Date.now(), resetting = false, durationMs = Infinity) {
+    const closeMs = Math.min(ARENA_ENTRY_CLOSE_MS, durationMs / 5);
+    return {
+        closed: resetting || (Number.isFinite(resetAt) && now >= resetAt - closeMs),
+        closesInMs: Number.isFinite(resetAt) ? Math.max(0, resetAt - closeMs - now) : null,
+        resetsInMs: Number.isFinite(resetAt) ? Math.max(0, resetAt - now) : null,
+    };
+}
+
+export function isInsideSpawnZone(zone, x, y, margin = 0) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    if (!zone) return true;
+    return !zone.fullyClosed && zone.radius > margin
+        && Math.hypot(x - (zone.cx ?? zone.x), y - (zone.cy ?? zone.y)) <= zone.radius - margin;
+}
+
+export function sampleZoneSpawn(zone, margin, random = Math.random) {
+    const cx = zone.cx ?? zone.x, cy = zone.cy ?? zone.y;
+    if (!isInsideSpawnZone(zone, cx, cy, margin)) return null;
+    const angle = random() * Math.PI * 2;
+    const radius = Math.sqrt(random()) * (zone.radius - margin);
+    return { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius };
+}
+
+export function pickRectangularArenaSpawn(width, height, radius, zone, random = Math.random) {
+    for (let i = 0; i < (zone ? 32 : 1); i++) {
+        const point = zone ? sampleZoneSpawn(zone, radius + 16, random) : { x: random() * width, y: random() * height };
+        if (!point) return null;
+        const x = Math.max(radius, Math.min(width - radius, point.x));
+        const y = Math.max(radius, Math.min(height - radius, point.y));
+        if (isInsideSpawnZone(zone, x, y, radius + 16)) return { x, y };
+    }
+    return null;
+}
 
 export function getArenaResetZone(resetAt, now, { cx = 0, cy = 0, radius }) {
     if (!Number.isFinite(resetAt) || !Number.isFinite(radius)) return null;
