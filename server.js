@@ -1,3 +1,4 @@
+import { parseResetIds, planRewardReset, resetBlockReason } from './admin-reward-reset.js';
 import express from 'express';
 import { cashoutBreakdown } from './cashout-breakdown.js';
 import { createExternalGames } from './external-games/service.js';
@@ -7435,10 +7436,180 @@ app.get('/api/admin/dashboard/overview', authenticateAdmin, async (req, res) => 
     }
 });
 
+async function loadRewardHistory(compact) {
+    const walletEventNames = [
+        'reward_pool_contribution',
+        'reward_pool_correction',
+        'reward_pool_sweep',
+        'sponsored_rewards_claim',
+        'affiliate_payout',
+        'reward_owner_surplus_sweep',
+        'reward_pool_factory_reset',
+        'admin_reward_adjustment',
+    ];
+    const [rewardTxs, recentClaims, walletTxs] = await Promise.all([
+        Transaction.find({
+            $or: [
+                { 'meta.event': { $in: ['sponsored_rewards_claim', 'tournament_reward', 'tournament_reward_claim', 'free_ticket_join'] } },
+                { 'meta.freeTicketChallengeApplied': true },
+                { 'meta.challengeProgressApplied': true },
+                { 'meta.starterRewardCompleted': true },
+                { 'meta.permanentRewardApplied': true },
+                { 'meta.isFreeTicketPlay': true },
+                { 'meta.isRentExemptFallback': true },
+                { 'meta.action': 'reset_unfinished_rewards' },
+            ],
+        }).sort({ createdAt: -1 }).limit(120).lean(),
+        RewardClaim.find({})
+            .sort({ updatedAt: -1 })
+            .limit(compact ? 12 : 30)
+            .populate('userId', 'username email')
+            .lean(),
+        Transaction.find({ 'meta.event': { $in: walletEventNames } })
+            .sort({ createdAt: -1 })
+            .limit(compact ? 14 : 80)
+            .lean(),
+    ]);
+    const userIds = [...new Set([...rewardTxs, ...walletTxs].map(tx => tx.userId?.toString()).filter(Boolean))];
+    const users = await User.find({ _id: { $in: userIds } }).select('username').lean();
+    const userMap = Object.fromEntries(users.map(user => [user._id.toString(), user]));
+    const activity = [];
+    const pushActivity = (tx, kind, title, amountUsd, details, wallet = 'reward') => {
+        const user = userMap[tx.userId?.toString()];
+        activity.push({
+            id: `${tx._id}:${kind}`,
+            transactionId: tx._id,
+            userId: tx.userId || null,
+            username: user?.username || 'Unknown',
+            kind,
+            title,
+            amountUsd: Number((Number(amountUsd) || 0).toFixed(6)),
+            details,
+            wallet,
+            status: tx.status,
+            createdAt: tx.createdAt,
+        });
+    };
+    for (const tx of rewardTxs) {
+        const meta = tx.meta || {};
+        if (meta.freeTicketChallengeApplied) pushActivity(tx, 'free-ticket', 'Free ticket unlocked', 0, 'Completed the first qualifying real-money game challenge');
+        if (meta.event === 'free_ticket_join') pushActivity(tx, 'free-ticket', 'Free ticket used', 0, `${meta.mode || 'Normal'} · $${Number(meta.entryFeeUsd || 0).toFixed(2)} room`);
+        if (meta.isFreeTicketPlay && (tx.type === 'withdraw' || meta.rewardEligibleUsd != null)) {
+            const credited = Number(meta.rewardCreditedUsd) || 0;
+            const eligible = Number(meta.rewardEligibleUsd) || 0;
+            pushActivity(tx, 'starter', credited > 0 ? 'Free-ticket reward credited' : 'Free-ticket reward blocked', credited, `${meta.mode || 'Arena'} · eligible $${eligible.toFixed(2)}${meta.rewardBlocked ? ' · blocked' : ''}`);
+        }
+        if (meta.challengeProgressApplied) {
+            pushActivity(tx, 'starter-progress', meta.starterRewardCompleted ? 'Starter challenge completed' : 'Starter challenge progress', Number(meta.starterRewardAmountUsd) || 0, `$${Number(meta.entryFeeUsd || 0).toFixed(2)} ${meta.mode || 'normal'} game`);
+        }
+        if (meta.permanentRewardApplied) {
+            pushActivity(tx, 'permanent', Number(meta.permanentRewardUnlockedUsd) > 0 ? 'Permanent reward unlocked' : 'Permanent reward progress', Number(meta.permanentRewardUnlockedUsd) || Number(meta.permanentRewardContributionUsd) || 0, `$${Number(meta.permanentCashoutVolumeUsd || 0).toFixed(2)} cashout volume · ${Number(meta.permanentRewardCyclesCompleted) || 0} cycle(s)`);
+        }
+        if (meta.isRentExemptFallback) pushActivity(tx, 'retained', 'Cashout retained for player', txAmountUsd(tx), 'Destination wallet was below Solana rent minimum');
+        if (meta.event === 'sponsored_rewards_claim') {
+            pushActivity(tx, 'claim', 'Reward-wallet claim paid', -(Number(meta.amountUsd) || txAmountUsd(tx)), `Starter $${Number(meta.starterAmountUsd || 0).toFixed(2)} · permanent $${Number(meta.permanentAmountUsd || 0).toFixed(2)} · retained $${Number(meta.retainedWinningsAmountUsd || 0).toFixed(2)}`);
+        }
+        if (meta.event === 'tournament_reward') pushActivity(tx, 'tournament', 'Tournament prize credited', Number(meta.amountUsd) || txAmountUsd(tx), `${meta.tournamentName || 'Tournament'} · placement #${meta.placement || '—'}`, 'tournament');
+        if (meta.event === 'tournament_reward_claim') pushActivity(tx, 'tournament-claim', 'Tournament reward claimed', -(Number(meta.amountUsd) || txAmountUsd(tx)), 'Paid from the tournament reward balance', 'tournament');
+        if (meta.action === 'reset_unfinished_rewards') pushActivity(tx, 'reset', 'Unfinished rewards reset', -(Number(meta.releasedToOwnerSurplusUsd) || 0), 'Funded reserve released to owner surplus; lifetime and tournament history preserved');
+    }
+
+    const claims = recentClaims.map(claim => ({
+        id: claim._id,
+        username: claim.userId?.username || claim.userId?.email || 'Unknown',
+        userId: claim.userId?._id || null,
+        amountUsd: Number((Number(claim.amountUsd) || 0).toFixed(6)),
+        sponsoredAmountUsd: Number((Number(claim.sponsoredAmountUsd) || 0).toFixed(6)),
+        permanentAmountUsd: Number((Number(claim.permanentAmountUsd) || 0).toFixed(6)),
+        retainedAmountUsd: Number((Number(claim.rentFallbackAmountUsd) || 0).toFixed(6)),
+        solAmount: claim.solAmount == null ? null : Number(claim.solAmount),
+        status: claim.status,
+        signature: claim.signature || null,
+        error: claim.error || null,
+        createdAt: claim.createdAt,
+        updatedAt: claim.updatedAt,
+    }));
+
+    const walletActivity = walletTxs.map(tx => {
+        const meta = tx.meta || {};
+        const event = meta.event;
+        const user = userMap[tx.userId?.toString()];
+        let direction = 'accounting';
+        let title = meta.reason || event;
+        let details = 'Reward accounting updated';
+        let amountUsd = 0;
+        if (event === 'reward_pool_sweep') {
+            direction = 'in';
+            title = 'Received from house wallet';
+            amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
+            details = `${Number(meta.solAmount || tx.amount || 0).toFixed(6)} SOL transferred into the reward wallet`;
+        } else if (event === 'sponsored_rewards_claim') {
+            direction = 'out';
+            title = 'Player reward paid';
+            amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
+            details = `${user?.username || 'Unknown'} · starter $${Number(meta.starterAmountUsd || 0).toFixed(2)} · permanent $${Number(meta.permanentAmountUsd || 0).toFixed(2)} · retained $${Number(meta.retainedWinningsAmountUsd || 0).toFixed(2)}`;
+        } else if (event === 'affiliate_payout') {
+            direction = 'out';
+            title = 'Affiliate reward paid';
+            amountUsd = txAmountUsd(tx);
+            details = `${user?.username || 'Unknown'} · paid to affiliate wallet`;
+        } else if (event === 'reward_owner_surplus_sweep') {
+            direction = 'out';
+            title = 'Safe surplus withdrawn';
+            amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
+            details = 'Reward wallet → owner vault';
+        } else if (event === 'reward_pool_factory_reset') {
+            direction = 'out';
+            title = 'Reward pool reset withdrawal';
+            amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
+            details = `Reward wallet → owner vault · $${Number(meta.retainedBufferUsd || 0).toFixed(2)} retained as buffer`;
+        } else if (event === 'reward_pool_contribution') {
+            title = 'Game fee reserved for rewards';
+            amountUsd = Number(meta.contributionUsd) || 0;
+            details = `${user?.username || 'Unknown'} · ${meta.mode || 'game'} · waits in house until settlement`;
+        } else if (event === 'reward_pool_correction') {
+            title = 'Pending reward reserve corrected';
+            amountUsd = Number(meta.correctionUsd) || 0;
+            details = meta.reason || 'Accounting correction';
+        } else if (event === 'admin_reward_adjustment') {
+            title = 'Admin changed reward balances';
+            details = user?.username || 'Admin adjustment';
+        }
+        return {
+            id: tx._id,
+            event,
+            direction,
+            title,
+            details,
+            amountUsd: Number((Number(amountUsd) || 0).toFixed(6)),
+            solAmount: meta.solAmount == null ? null : Number(meta.solAmount),
+            status: tx.status,
+            signature: meta.signature || null,
+            createdAt: tx.createdAt,
+        };
+    });
+
+    return { activity: activity.slice(0, 40), claims, walletActivity };
+}
+
 app.get('/api/admin/dashboard/rewards', authenticateAdmin, async (req, res) => {
     try {
-        const [users, rewardPoolState] = await Promise.all([
-            User.find({}).select([
+        if (req.query.section === 'history') return res.json(await loadRewardHistory(true));
+        // Skip accounts without a ticket, challenge progress or reward balance before building rows.
+        const rewardAccounts = {
+            $or: [
+                { hasFreeTicket: true }, { freeTicketUsed: true }, { freeTicketChallengeCompleted: true },
+                { sponsoredRewardsCompleted: true }, { sponsoredRewardsUnlocked: true },
+                { completedFiveDollarNormalGames: { $gt: 0 } }, { completedTenDollarNormalGames: { $gt: 0 } },
+                { sponsoredRewardsBalance: { $gt: 0 } }, { fundedRewardsUsd: { $gt: 0 } },
+                { permanentRewardProgressVolumeUsdMicros: { $gt: 0 } }, { permanentRewardProgressEarnedUsdMicros: { $gt: 0 } },
+                { permanentRewardsBalanceUsdMicros: { $gt: 0 } }, { rentFallbackBalanceUsd: { $gt: 0 } },
+                { rewardClaimReservedUsd: { $gt: 0 } }, { tournamentRewardsBalance: { $gt: 0 } },
+                { tournamentRewardClaimReservedUsd: { $gt: 0 } },
+            ],
+        };
+        const [users, rewardPoolState, affiliateMicros] = await Promise.all([
+            User.find(rewardAccounts).select([
             'username', 'email', 'excludedFromReports', 'isOwnerAccount',
             'rewardsDisabled', 'rewardsDisabledReason',
             'hasFreeTicket', 'freeTicketUsed', 'freeTicketChallengeCompleted',
@@ -7453,10 +7624,11 @@ app.get('/api/admin/dashboard/rewards', authenticateAdmin, async (req, res) => {
             'lastActiveAt',
             ].join(' ')).lean(),
             hydrateRewardPoolState(),
+            getOutstandingAffiliateLiabilityUsdMicros(),
         ]);
 
+        const { cycleVolumeUsd } = serializePermanentRewards();
         const owners = users.map(user => {
-            const permanentRewards = serializePermanentRewards(user);
             const starterPotentialUsd = Math.max(0, Number(user.sponsoredRewardsBalance) || 0);
             const starterUsd = getStarterRewardLiabilityUsd(user);
             const starterUnfundedUsd = Math.max(0, starterPotentialUsd - starterUsd);
@@ -7480,6 +7652,7 @@ app.get('/api/admin/dashboard/rewards', authenticateAdmin, async (req, res) => {
 
             return {
                 id: user._id,
+                resetBlocked: resetBlockReason(user),
                 username: user.username,
                 email: user.email || null,
                 excludedFromReports: !!user.excludedFromReports,
@@ -7498,7 +7671,7 @@ app.get('/api/admin/dashboard/rewards', authenticateAdmin, async (req, res) => {
                     permanentUsd: Number(permanentUsd.toFixed(6)),
                     permanentProgressUsd: Number(permanentProgressUsd.toFixed(6)),
                     permanentProgressVolumeUsd: Number(permanentProgressVolumeUsd.toFixed(6)),
-                    permanentCycleVolumeUsd: Number(permanentRewards.cycleVolumeUsd) || 50,
+                    permanentCycleVolumeUsd: cycleVolumeUsd,
                     permanentLifetimeVolumeUsd: Number(((Number(user.permanentRewardLifetimeVolumeUsdMicros) || 0) / 1_000_000).toFixed(6)),
                     permanentLifetimeEarnedUsd: Number(((Number(user.permanentRewardLifetimeEarnedUsdMicros) || 0) / 1_000_000).toFixed(6)),
                     permanentCyclesCompleted: Number(user.permanentRewardCyclesCompleted) || 0,
@@ -7523,83 +7696,8 @@ app.get('/api/admin/dashboard/rewards', authenticateAdmin, async (req, res) => {
                 tournamentClaimInProgress: !!user.tournamentRewardClaimInProgress,
                 reasons,
             };
-        }).filter(owner => owner.totalRewardsUsd > 0 || owner.freeTicket.available || owner.freeTicket.used || owner.starterChallenge.status !== 'not-started')
+        }).filter(owner => !owner.resetBlocked || owner.totalRewardsUsd > 0 || owner.freeTicket.available || owner.freeTicket.used || owner.starterChallenge.status !== 'not-started')
             .sort((a, b) => b.rewardWalletUsd - a.rewardWalletUsd || b.totalRewardsUsd - a.totalRewardsUsd);
-
-        const walletEventNames = [
-            'reward_pool_contribution',
-            'reward_pool_correction',
-            'reward_pool_sweep',
-            'sponsored_rewards_claim',
-            'affiliate_payout',
-            'reward_owner_surplus_sweep',
-            'reward_pool_factory_reset',
-            'admin_reward_adjustment',
-        ];
-        const [rewardTxs, recentClaims, walletTxs] = await Promise.all([
-            Transaction.find({
-                $or: [
-                    { 'meta.event': { $in: ['sponsored_rewards_claim', 'tournament_reward', 'tournament_reward_claim', 'free_ticket_join'] } },
-                    { 'meta.freeTicketChallengeApplied': true },
-                    { 'meta.challengeProgressApplied': true },
-                    { 'meta.starterRewardCompleted': true },
-                    { 'meta.permanentRewardApplied': true },
-                    { 'meta.isFreeTicketPlay': true },
-                    { 'meta.isRentExemptFallback': true },
-                    { 'meta.action': 'reset_unfinished_rewards' },
-                ],
-            }).sort({ createdAt: -1 }).limit(120).lean(),
-            RewardClaim.find({})
-                .sort({ updatedAt: -1 })
-                .limit(30)
-                .populate('userId', 'username email')
-                .lean(),
-            Transaction.find({ 'meta.event': { $in: walletEventNames } })
-                .sort({ createdAt: -1 })
-                .limit(80)
-                .lean(),
-        ]);
-        const userMap = Object.fromEntries(users.map(user => [user._id.toString(), user]));
-        const activity = [];
-        const pushActivity = (tx, kind, title, amountUsd, details, wallet = 'reward') => {
-            const user = userMap[tx.userId?.toString()];
-            activity.push({
-                id: `${tx._id}:${kind}`,
-                transactionId: tx._id,
-                userId: tx.userId || null,
-                username: user?.username || 'Unknown',
-                kind,
-                title,
-                amountUsd: Number((Number(amountUsd) || 0).toFixed(6)),
-                details,
-                wallet,
-                status: tx.status,
-                createdAt: tx.createdAt,
-            });
-        };
-        for (const tx of rewardTxs) {
-            const meta = tx.meta || {};
-            if (meta.freeTicketChallengeApplied) pushActivity(tx, 'free-ticket', 'Free ticket unlocked', 0, 'Completed the first qualifying real-money game challenge');
-            if (meta.event === 'free_ticket_join') pushActivity(tx, 'free-ticket', 'Free ticket used', 0, `${meta.mode || 'Normal'} · $${Number(meta.entryFeeUsd || 0).toFixed(2)} room`);
-            if (meta.isFreeTicketPlay && (tx.type === 'withdraw' || meta.rewardEligibleUsd != null)) {
-                const credited = Number(meta.rewardCreditedUsd) || 0;
-                const eligible = Number(meta.rewardEligibleUsd) || 0;
-                pushActivity(tx, 'starter', credited > 0 ? 'Free-ticket reward credited' : 'Free-ticket reward blocked', credited, `${meta.mode || 'Arena'} · eligible $${eligible.toFixed(2)}${meta.rewardBlocked ? ' · blocked' : ''}`);
-            }
-            if (meta.challengeProgressApplied) {
-                pushActivity(tx, 'starter-progress', meta.starterRewardCompleted ? 'Starter challenge completed' : 'Starter challenge progress', Number(meta.starterRewardAmountUsd) || 0, `$${Number(meta.entryFeeUsd || 0).toFixed(2)} ${meta.mode || 'normal'} game`);
-            }
-            if (meta.permanentRewardApplied) {
-                pushActivity(tx, 'permanent', Number(meta.permanentRewardUnlockedUsd) > 0 ? 'Permanent reward unlocked' : 'Permanent reward progress', Number(meta.permanentRewardUnlockedUsd) || Number(meta.permanentRewardContributionUsd) || 0, `$${Number(meta.permanentCashoutVolumeUsd || 0).toFixed(2)} cashout volume · ${Number(meta.permanentRewardCyclesCompleted) || 0} cycle(s)`);
-            }
-            if (meta.isRentExemptFallback) pushActivity(tx, 'retained', 'Cashout retained for player', txAmountUsd(tx), 'Destination wallet was below Solana rent minimum');
-            if (meta.event === 'sponsored_rewards_claim') {
-                pushActivity(tx, 'claim', 'Reward-wallet claim paid', -(Number(meta.amountUsd) || txAmountUsd(tx)), `Starter $${Number(meta.starterAmountUsd || 0).toFixed(2)} · permanent $${Number(meta.permanentAmountUsd || 0).toFixed(2)} · retained $${Number(meta.retainedWinningsAmountUsd || 0).toFixed(2)}`);
-            }
-            if (meta.event === 'tournament_reward') pushActivity(tx, 'tournament', 'Tournament prize credited', Number(meta.amountUsd) || txAmountUsd(tx), `${meta.tournamentName || 'Tournament'} · placement #${meta.placement || '—'}`, 'tournament');
-            if (meta.event === 'tournament_reward_claim') pushActivity(tx, 'tournament-claim', 'Tournament reward claimed', -(Number(meta.amountUsd) || txAmountUsd(tx)), 'Paid from the tournament reward balance', 'tournament');
-            if (meta.action === 'reset_unfinished_rewards') pushActivity(tx, 'reset', 'Unfinished rewards reset', -(Number(meta.releasedToOwnerSurplusUsd) || 0), 'Funded reserve released to owner surplus; lifetime and tournament history preserved');
-        }
 
         const totals = owners.reduce((result, owner) => {
             result.rewardWalletLiabilityUsd += owner.rewardWalletUsd;
@@ -7618,94 +7716,37 @@ app.get('/api/admin/dashboard/rewards', authenticateAdmin, async (req, res) => {
         for (const key of Object.keys(totals)) {
             if (key.endsWith('Usd')) totals[key] = Number(totals[key].toFixed(6));
         }
-        const affiliateLiabilityUsd = microsToUsd(await getOutstandingAffiliateLiabilityUsdMicros());
+        const affiliateLiabilityUsd = microsToUsd(affiliateMicros);
         totals.affiliateUsd = Number(affiliateLiabilityUsd.toFixed(6));
         totals.playerRewardWalletLiabilityUsd = totals.rewardWalletLiabilityUsd;
         totals.rewardWalletLiabilityUsd = Number((totals.rewardWalletLiabilityUsd + affiliateLiabilityUsd).toFixed(6));
         totals.pendingHouseUsd = Number((Math.max(0, Number(rewardPoolState?.pendingHouseUsd) || 0)).toFixed(6));
 
-        const claims = recentClaims.map(claim => ({
-            id: claim._id,
-            username: claim.userId?.username || claim.userId?.email || 'Unknown',
-            userId: claim.userId?._id || null,
-            amountUsd: Number((Number(claim.amountUsd) || 0).toFixed(6)),
-            sponsoredAmountUsd: Number((Number(claim.sponsoredAmountUsd) || 0).toFixed(6)),
-            permanentAmountUsd: Number((Number(claim.permanentAmountUsd) || 0).toFixed(6)),
-            retainedAmountUsd: Number((Number(claim.rentFallbackAmountUsd) || 0).toFixed(6)),
-            solAmount: claim.solAmount == null ? null : Number(claim.solAmount),
-            status: claim.status,
-            signature: claim.signature || null,
-            error: claim.error || null,
-            createdAt: claim.createdAt,
-            updatedAt: claim.updatedAt,
-        }));
-
-        const walletActivity = walletTxs.map(tx => {
-            const meta = tx.meta || {};
-            const event = meta.event;
-            const user = userMap[tx.userId?.toString()];
-            let direction = 'accounting';
-            let title = meta.reason || event;
-            let details = 'Reward accounting updated';
-            let amountUsd = 0;
-            if (event === 'reward_pool_sweep') {
-                direction = 'in';
-                title = 'Received from house wallet';
-                amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
-                details = `${Number(meta.solAmount || tx.amount || 0).toFixed(6)} SOL transferred into the reward wallet`;
-            } else if (event === 'sponsored_rewards_claim') {
-                direction = 'out';
-                title = 'Player reward paid';
-                amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
-                details = `${user?.username || 'Unknown'} · starter $${Number(meta.starterAmountUsd || 0).toFixed(2)} · permanent $${Number(meta.permanentAmountUsd || 0).toFixed(2)} · retained $${Number(meta.retainedWinningsAmountUsd || 0).toFixed(2)}`;
-            } else if (event === 'affiliate_payout') {
-                direction = 'out';
-                title = 'Affiliate reward paid';
-                amountUsd = txAmountUsd(tx);
-                details = `${user?.username || 'Unknown'} · paid to affiliate wallet`;
-            } else if (event === 'reward_owner_surplus_sweep') {
-                direction = 'out';
-                title = 'Safe surplus withdrawn';
-                amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
-                details = 'Reward wallet → owner vault';
-            } else if (event === 'reward_pool_factory_reset') {
-                direction = 'out';
-                title = 'Reward pool reset withdrawal';
-                amountUsd = Number(meta.amountUsd) || txAmountUsd(tx);
-                details = `Reward wallet → owner vault · $${Number(meta.retainedBufferUsd || 0).toFixed(2)} retained as buffer`;
-            } else if (event === 'reward_pool_contribution') {
-                title = 'Game fee reserved for rewards';
-                amountUsd = Number(meta.contributionUsd) || 0;
-                details = `${user?.username || 'Unknown'} · ${meta.mode || 'game'} · waits in house until settlement`;
-            } else if (event === 'reward_pool_correction') {
-                title = 'Pending reward reserve corrected';
-                amountUsd = Number(meta.correctionUsd) || 0;
-                details = meta.reason || 'Accounting correction';
-            } else if (event === 'admin_reward_adjustment') {
-                title = 'Admin changed reward balances';
-                details = user?.username || 'Admin adjustment';
-            }
-            return {
-                id: tx._id,
-                event,
-                direction,
-                title,
-                details,
-                amountUsd: Number((Number(amountUsd) || 0).toFixed(6)),
-                solAmount: meta.solAmount == null ? null : Number(meta.solAmount),
-                status: tx.status,
-                signature: meta.signature || null,
-                createdAt: tx.createdAt,
-            };
-        });
-
-        return res.json({
-            totals,
-            owners,
-            activity: activity.slice(0, 40),
-            claims,
-            walletActivity,
-        });
+        if (req.query.section === 'owners') {
+            return res.json({
+                totals,
+                owners: owners.map(owner => ({
+                    id: owner.id,
+                    username: owner.username,
+                    email: owner.email,
+                    isOwnerAccount: owner.isOwnerAccount,
+                    rewardsDisabled: owner.rewardsDisabled,
+                    rewardWalletUsd: owner.rewardWalletUsd,
+                    reasons: owner.reasons,
+                    starterChallenge: owner.starterChallenge,
+                    freeTicket: owner.freeTicket,
+                    claimInProgress: owner.claimInProgress,
+                    tournamentClaimInProgress: owner.tournamentClaimInProgress,
+                    resetBlocked: owner.resetBlocked,
+                    breakdown: {
+                        permanentProgressVolumeUsd: owner.breakdown.permanentProgressVolumeUsd,
+                        permanentCycleVolumeUsd: owner.breakdown.permanentCycleVolumeUsd,
+                        permanentCyclesCompleted: owner.breakdown.permanentCyclesCompleted,
+                    },
+                })),
+            });
+        }
+        return res.json({ totals, owners, ...await loadRewardHistory(false) });
     } catch (err) {
         console.error('Admin rewards dashboard error:', err);
         return res.status(500).json({ message: 'Could not load reward ownership.' });
@@ -9351,91 +9392,54 @@ app.put('/api/admin/users/:userId/reward-access', authenticateAdmin, async (req,
     }
 });
 
-app.post('/api/admin/users/:userId/reset-unfinished-rewards', authenticateAdmin, sensitiveRateLimit({ limit: 10, windowMs: 60 * 60_000 }), async (req, res) => {
-    const { userId } = req.params;
-    if (!mongoose.Types.ObjectId.isValid(userId)) return res.status(400).json({ message: 'Invalid user id' });
-    if (rewardPoolAdminResetting) return res.status(409).json({ message: 'Reward pool maintenance is already running.' });
-    if (isUserJoining(userId) || processingCashouts.has(String(userId)) || findPlayerInArena(userId) || isPlayerInBR(userId)) {
-        return res.status(409).json({ message: 'This user is joining, queued, playing, or cashing out. Wait until the account is idle.' });
+const limitRewardReset = sensitiveRateLimit({ limit: 10, windowMs: 60 * 60_000 });
+app.post('/api/admin/users/:userId/reset-unfinished-rewards', authenticateAdmin, limitRewardReset, resetUnfinishedRewards);
+app.post('/api/admin/rewards/reset-unfinished', authenticateAdmin, limitRewardReset, resetUnfinishedRewards);
+
+async function resetUnfinishedRewards(req, res) {
+    const single = !!req.params.userId;
+    const ids = parseResetIds(single ? [req.params.userId] : req.body?.userIds);
+    if (!ids || req.body?.confirmed !== true) {
+        return res.status(400).json({ message: 'Confirm the reset and supply 1 to 50 valid user IDs.' });
     }
-
+    if (rewardPoolAdminResetting) return res.status(409).json({ message: 'Reward pool maintenance is already running.' });
+    const isBusy = id => isUserJoining(id) || processingCashouts.has(id) || findPlayerInArena(id) || isPlayerInBR(id);
     rewardPoolAdminResetting = true;
-    const session = await mongoose.startSession();
+    let session;
     try {
-        let result = null;
-        await session.withTransaction(async () => {
-            const user = await User.findById(userId).session(session);
-            if (!user) {
-                const error = new Error('User not found');
-                error.status = 404;
-                throw error;
-            }
-            if (req.body?.confirmed !== true) {
-                const error = new Error('Confirmation is required before resetting unfinished rewards.');
-                error.status = 400;
-                throw error;
-            }
-            const activeClaim = await RewardClaim.exists({
-                userId: user._id,
-                status: { $in: ['reserved', 'broadcast'] },
-            }).session(session);
-            if (user.rewardClaimInProgress || (Number(user.rewardClaimReservedUsd) || 0) > 0 || activeClaim) {
-                const error = new Error('This user has an active reward claim. Let it settle first.');
-                error.status = 409;
-                throw error;
-            }
+        session = await mongoose.startSession();
+        const result = await session.withTransaction(async () => {
+            const users = await User.find({ _id: { $in: ids } }).session(session);
+            const claims = await RewardClaim.find({
+                userId: { $in: ids }, status: { $in: ['reserved', 'broadcast'] },
+            }).select('userId').session(session).lean();
+            const { entries, skipped, releasedUsd } = planRewardReset(ids, users, claims.map(c => c.userId), isBusy, req.user.id);
+            const resetIds = entries.map(entry => entry.userId);
+            const summary = { count: entries.length, skipped, releasedUsd };
+            if (!entries.length) return summary;
 
-            const starterPotentialUsd = Math.max(0, Number(user.sponsoredRewardsBalance) || 0);
-            const permanentAvailableUsd = Math.max(0, Number(user.permanentRewardsBalanceUsdMicros) || 0) / 1_000_000;
-            const retainedCashoutUsd = Math.max(0, Number(user.rentFallbackBalanceUsd) || 0);
-            if (user.sponsoredRewardsCompleted || user.sponsoredRewardsUnlocked || permanentAvailableUsd > 0 || retainedCashoutUsd > 0) {
-                const error = new Error('Only unfinished challenge reserves can be reset. Claimable rewards and retained cashouts are protected.');
-                error.status = 409;
-                throw error;
-            }
-
-            const releasedStarterUsd = getStarterRewardLiabilityUsd(user);
-            const releasedPermanentProgressUsd = permanentProgressReserveUsd(user.permanentRewardProgressEarnedUsdMicros);
-            const releasedUsd = releasedStarterUsd + releasedPermanentProgressUsd;
-            const hasResettableState = starterPotentialUsd > 0
-                || (Number(user.fundedRewardsUsd) || 0) > 0
-                || (Number(user.permanentRewardProgressVolumeUsdMicros) || 0) > 0
-                || (Number(user.permanentRewardProgressEarnedUsdMicros) || 0) > 0
-                || user.hasFreeTicket
-                || user.freeTicketChallengeCompleted
-                || (Number(user.completedFiveDollarNormalGames) || 0) > 0
-                || (Number(user.completedTenDollarNormalGames) || 0) > 0;
-            if (!hasResettableState) {
-                const error = new Error('This user has no unfinished reward state to reset.');
-                error.status = 400;
-                throw error;
-            }
-
-            const userReset = await User.updateOne(
-                { _id: user._id, rewardClaimInProgress: { $ne: true } },
-                { $set: {
-                    hasFreeTicket: false,
-                    freeTicketUsed: true,
-                    freeTicketChallengeCompleted: false,
-                    freeTicketChallengeCompletedAt: null,
-                    freeTicketChallengeCheckedAt: new Date(),
-                    completedFiveDollarNormalGames: 0,
-                    completedTenDollarNormalGames: 0,
-                    sponsoredRewardsCompleted: false,
-                    sponsoredRewardsUnlocked: false,
-                    sponsoredRewardsBalance: 0,
-                    fundedRewardsUsd: 0,
-                    permanentRewardProgressVolumeUsdMicros: 0,
-                    permanentRewardProgressEarnedUsdMicros: 0,
-                } },
+            const fields = {
+                hasFreeTicket: false,
+                freeTicketUsed: true,
+                freeTicketChallengeCompleted: false,
+                freeTicketChallengeCompletedAt: null,
+                completedFiveDollarNormalGames: 0,
+                completedTenDollarNormalGames: 0,
+                sponsoredRewardsCompleted: false,
+                sponsoredRewardsUnlocked: false,
+                sponsoredRewardsBalance: 0,
+                fundedRewardsUsd: 0,
+                permanentRewardProgressVolumeUsdMicros: 0,
+                permanentRewardProgressEarnedUsdMicros: 0,
+            };
+            const updated = await User.updateMany(
+                { _id: { $in: resetIds }, rewardClaimInProgress: { $ne: true } },
+                { $set: { ...fields, freeTicketChallengeCheckedAt: new Date() } },
                 { session },
             );
-            if (userReset.matchedCount !== 1) {
-                const error = new Error('The user reward state changed while resetting. No changes were committed.');
-                error.status = 409;
-                throw error;
+            if (updated.matchedCount !== entries.length) {
+                throw Object.assign(new Error('Reward state changed. No changes were committed.'), { status: 409 });
             }
-
             if (releasedUsd > 0) {
                 await RewardPoolState.updateOne(
                     { key: 'global' },
@@ -9443,53 +9447,28 @@ app.post('/api/admin/users/:userId/reset-unfinished-rewards', authenticateAdmin,
                     { upsert: true, session },
                 );
             }
+            const snapshotFields = Object.fromEntries(Object.entries(fields).map(([key, value]) => ['snapshots.$[snapshot].' + key, value]));
             await RewardSecurityAlert.updateMany(
-                { 'snapshots.userId': user._id },
-                { $set: {
-                    'snapshots.$[snapshot].hasFreeTicket': false,
-                    'snapshots.$[snapshot].freeTicketUsed': true,
-                    'snapshots.$[snapshot].freeTicketChallengeCompleted': false,
-                    'snapshots.$[snapshot].freeTicketChallengeCompletedAt': null,
-                    'snapshots.$[snapshot].completedFiveDollarNormalGames': 0,
-                    'snapshots.$[snapshot].completedTenDollarNormalGames': 0,
-                    'snapshots.$[snapshot].sponsoredRewardsUnlocked': false,
-                    'snapshots.$[snapshot].sponsoredRewardsCompleted': false,
-                    'snapshots.$[snapshot].sponsoredRewardsBalance': 0,
-                    'snapshots.$[snapshot].fundedRewardsUsd': 0,
-                    'snapshots.$[snapshot].permanentRewardProgressVolumeUsdMicros': 0,
-                    'snapshots.$[snapshot].permanentRewardProgressEarnedUsdMicros': 0,
-                } },
-                { arrayFilters: [{ 'snapshot.userId': user._id }], session },
+                { 'snapshots.userId': { $in: resetIds } },
+                { $set: snapshotFields },
+                { arrayFilters: [{ 'snapshot.userId': { $in: resetIds } }], session },
             );
-            await Transaction.create([{
-                userId: user._id,
-                type: 'game',
-                amount: 0,
-                currency: 'USD',
-                meta: {
-                    event: 'admin_action',
-                    action: 'reset_unfinished_rewards',
-                    adminActorId: String(req.user.id),
-                    starterPotentialDiscardedUsd: starterPotentialUsd,
-                    releasedStarterReserveUsd: releasedStarterUsd,
-                    releasedPermanentProgressUsd,
-                    releasedToOwnerSurplusUsd: releasedUsd,
-                    permanentLifetimeHistoryPreserved: true,
-                    tournamentRewardsPreserved: true,
-                },
-                status: 'confirmed',
-            }], { session });
-
-            result = {
-                username: user.username,
-                releasedUsd,
-                discardedPotentialUsd: Math.max(0, starterPotentialUsd - releasedStarterUsd),
-            };
+            await Transaction.create(entries, { session, ordered: true });
+            if (single) {
+                summary.username = users[0].username;
+                summary.discardedPotentialUsd = Math.max(0, entries[0].meta.starterPotentialDiscardedUsd - entries[0].meta.releasedStarterReserveUsd);
+            }
+            return summary;
         });
+        if (single && !result.count) {
+            const message = result.skipped[0].reason;
+            return res.status(message === 'User not found' ? 404 : message === 'No unfinished rewards' ? 400 : 409).json({ message });
+        }
+        const target = single ? result.username : result.count + ' of ' + ids.length + ' accounts';
         return res.json({
             success: true,
             ...result,
-            message: `Unfinished rewards reset for ${result.username}. $${result.releasedUsd.toFixed(2)} of funded reserve is now tracked as owner surplus.`,
+            message: 'Unfinished rewards reset for ' + target + '. $' + result.releasedUsd.toFixed(2) + ' released to owner surplus.',
         });
     } catch (err) {
         console.error('Reset unfinished rewards error:', err);
@@ -9500,10 +9479,10 @@ app.post('/api/admin/users/:userId/reset-unfinished-rewards', authenticateAdmin,
                 : (err.message || 'Could not reset unfinished rewards.'),
         });
     } finally {
-        await session.endSession();
         rewardPoolAdminResetting = false;
+        await session?.endSession();
     }
-});
+}
 
 app.get('/api/admin/reward-security-alerts', authenticateAdmin, async (req, res) => {
     try {
