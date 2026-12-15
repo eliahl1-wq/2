@@ -2,41 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     SLITHER, radiusScaleForSegmentCount, segmentSpacingForSegmentCount,
-    downsampleSegmentsForNetwork, relaxSnakeTrail, updateSnakeBodyFromPath, scangForSegmentCount,
+    downsampleSegmentsForNetwork, relaxSnakeTrail, updateSnakeBodyFromPath,
 } from './slither-engine.js';
 import {
     continuousSc, continuousArcLength, densifySpine,
 } from '../frontend/src/game/slither/snakePath.js';
-
-test('the first two links stay straight with the eyes through hard alternating turns', () => {
-    for (const count of [12, 48, 220, 500, 1200]) {
-        const spacing = segmentSpacingForSegmentCount(count);
-        const segments = Array.from({ length: count }, (_, i) => ({ x: -i * spacing, y: 0 }));
-        const snake = { segments, angle: 0 };
-        const head = segments[0];
-        const turn = SLITHER.turnRate * scangForSegmentCount(count) / SLITHER.serverTickRate;
-        for (let tick = 0; tick < 60; tick++) {
-            snake.angle += tick % 22 < 11 ? turn : -turn;
-            const dx = Math.cos(snake.angle);
-            const dy = Math.sin(snake.angle);
-            head.x += dx * 3.05;
-            head.y += dy * 3.05;
-            updateSnakeBodyFromPath(snake, spacing);
-            for (let i = 1; i <= 2; i++) {
-                assert.ok(Math.abs(head.x - segments[i].x - dx * i * spacing) < 1e-8);
-                assert.ok(Math.abs(head.y - segments[i].y - dy * i * spacing) < 1e-8);
-            }
-            for (let i = 1; i < 10; i++) {
-                const gap = Math.hypot(segments[i].x - segments[i - 1].x, segments[i].y - segments[i - 1].y);
-                assert.ok(gap > spacing * 0.9 && gap <= spacing * 1.001, 'no compressed or stretched joints');
-            }
-            if (tick === 10) {
-                const bend = (head.x - segments[6].x) * dy - (head.y - segments[6].y) * dx;
-                assert.ok(Math.abs(bend) > spacing, 'the remaining body must still bend');
-            }
-        }
-    }
-});
 
 test('width continues smoothly beyond the segment budget and agrees on client/server', () => {
     let previous = 0;

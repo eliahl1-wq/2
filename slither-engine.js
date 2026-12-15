@@ -828,40 +828,7 @@ export function updateSnakeBodyFromPath(snake, spacing) {
         }
     }
 
-    alignSnakeNeck(snake, spacing);
     trimSnakePath(path, segments.length * spacing + spacing * 4);
-}
-
-// Keep about one radius behind the eyes rigid. Leave the recorded path alone
-// so the rest of the body follows the actual turn, even after rapid reversals.
-function alignSnakeNeck(snake, spacing) {
-    const { segments, angle } = snake;
-    if (!Number.isFinite(angle) || spacing <= 0) return;
-    const head = segments[0];
-    const rigidSteps = Math.max(2, Math.min(4, headRadiusForSnake(snake) * 1.1 / spacing));
-    const dx = Math.cos(angle) * spacing;
-    const dy = Math.sin(angle) * spacing;
-    for (let i = 1; i < segments.length; i++) {
-        const point = segments[i];
-        // Blend the hinge continuously as the snake grows.
-        const weight = Math.min(1, Math.max(0, 1 - (i - rigidSteps) / 2));
-        if (weight > 0) {
-            point.x += (head.x - dx * i - point.x) * weight;
-            point.y += (head.y - dy * i - point.y) * weight;
-        }
-        if (weight === 1) continue;
-        // Rejoin the curved trail without stretching the joint behind the neck.
-        const prev = segments[i - 1];
-        const vx = point.x - prev.x;
-        const vy = point.y - prev.y;
-        const gap = Math.hypot(vx, vy);
-        if (gap <= spacing * 1.00001) {
-            if (weight === 0) break;
-            continue;
-        }
-        point.x = prev.x + vx * spacing / gap;
-        point.y = prev.y + vy * spacing / gap;
-    }
 }
 
 function hueFromColor(color) {
