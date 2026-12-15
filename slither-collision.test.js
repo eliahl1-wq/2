@@ -215,11 +215,7 @@ test('Side impact inside the neck area is non-lethal', () => {
         segments: [{ x: 0, y: 0 }, { x: -15, y: 0 }]
     };
 
-    // Snake B (head at 4, 10, body segment 1 at 4, 0)
-    // Distance from A head to B segment 1 is 4 (triggers body hit for A).
-    // Distance from B head to A head is sqrt(16+100) ≈ 10.77 (within head-to-head threshold 11.53).
-    // B head is far from A tail (21.47 > 12.89 body threshold).
-    // Since B is not moving towards A (B moving up, A moving right), B survives head-to-head.
+    // The heads clear each other and B's second point is inside its non-lethal neck.
     const snakeB = {
         id: 'B',
         balance: 1.0,
@@ -239,7 +235,7 @@ test('Side impact inside the neck area is non-lethal', () => {
 });
 
 test('Head-on collision (same size): both snakes die', () => {
-    // Head distance is 10 (which is < head-head threshold of ~11.53)
+    // Head distance is 10, just inside the head-on threshold.
     // Tails are at -10 and 20 respectively, so they are far from heads (> 20, no body collision).
     const snakeA = {
         id: 'A',
@@ -267,8 +263,7 @@ test('Head-on collision (same size): both snakes die', () => {
 });
 
 test('Head-on collision (different size): balance does not save either snake', () => {
-    // Snake A is 2x larger than B
-    // Head distance is 10 (which is < head-head threshold of ~11.95)
+    // A has twice the balance, but both have the same visible width.
     // Tails are far, preventing body collision.
     const snakeA = {
         id: 'A',
@@ -303,9 +298,91 @@ test('Heads crossing between ticks both die even without endpoint overlap', () =
     assert.equal(dead.get('b'), a);
 });
 
+function movingHead(id, x, y, angle, step = 3) {
+    return {
+        id, angle, segments: [{ x, y }],
+        _prevHeadX: x - step * Math.cos(angle),
+        _prevHeadY: y - step * Math.sin(angle),
+    };
+}
+
+function assertOnlyVictim(victim, survivor) {
+    for (const pair of [[victim, survivor], [survivor, victim]]) {
+        const dead = resolveAllSnakeCollisions(pair.map(entity => ({ entity })));
+        assert.equal(dead.size, 1);
+        assert.equal(dead.get(victim.id), survivor);
+    }
+}
+
+test('small edge overlaps are forgiven on both the head and body', () => {
+    const r = headRadiusForSegmentCount(2);
+    assert.ok(bodyCollisionThreshold(r, r) < 0.78 * 2 * r);
+    assert.ok(bodyCollisionThreshold(r, r) > 0.72 * 2 * r);
+    const incoming = movingHead('a', 0, 0, 0);
+    const opposing = movingHead('b', 0.83 * 2 * r, 0, Math.PI);
+    assert.equal(resolveAllSnakeCollisions([{ entity: incoming }, { entity: opposing }]).size, 0);
+});
+
+test('oblique contact kills the incoming nose, even with boost and a shared endpoint', () => {
+    const incoming = movingHead('incoming', 0, 0, 0, 14);
+    const cutter = movingHead('cutter', 0, 0, Math.PI / 2, 6);
+    assertOnlyVictim(incoming, cutter);
+    incoming.balance = 200;
+    assertOnlyVictim(incoming, cutter);
+});
+
+test('an exactly simultaneous perpendicular crossing yields to the right', () => {
+    const east = movingHead('east', 0, 0, 0, 12);
+    const south = movingHead('south', 0, 0, Math.PI / 2, 12);
+    assertOnlyVictim(south, east);
+});
+
+test('turning into the side of another head rarely causes two deaths', () => {
+    let doubles = 0;
+    for (let degrees = -90; degrees <= 90; degrees++) {
+        const incoming = movingHead('a', 0, 0, 0);
+        const turning = movingHead('b', 8, 0, Math.PI + degrees * Math.PI / 180);
+        const dead = resolveAllSnakeCollisions([{ entity: incoming }, { entity: turning }]);
+        assert.ok(dead.size > 0, 'intersecting heads cannot pass through one another');
+        if (dead.size === 2) doubles++;
+    }
+    assert.ok(doubles > 0 && doubles < 15, 'only a narrow head-on cone should kill both');
+});
+
+test('close parallel and separating heads can slide apart without a kill', () => {
+    for (const angles of [[0, 0], [-Math.PI / 2, Math.PI / 2]]) {
+        const a = movingHead('a', 0, 0, angles[0]);
+        const b = movingHead('b', 0, 9.5, angles[1]);
+        assert.equal(resolveAllSnakeCollisions([{ entity: a }, { entity: b }]).size, 0);
+    }
+});
+
+test('exactly opposed trajectories can skim past when both bodies clear', () => {
+    const a = movingHead('a', 0, 0, 0, 6);
+    const b = movingHead('b', 0, 9.6, Math.PI, 6);
+    assert.equal(resolveAllSnakeCollisions([{ entity: a }, { entity: b }]).size, 0);
+});
+
+test('overlapping necks in the same turn resolve as one contact', () => {
+    const spacing = segmentSpacingForSegmentCount(12);
+    const a = { id: 'a', angle: Math.PI, segments: Array.from({ length: 12 }, (_, i) => ({ x: i * spacing, y: 0 })) };
+    const b = { id: 'b', angle: -0.3, segments: Array.from({ length: 12 }, (_, i) => ({
+        x: 6 - i * spacing * Math.cos(0.3), y: 2 + i * spacing * Math.sin(0.3),
+    })) };
+    assertOnlyVictim(b, a);
+});
+
+test('a head eliminated early in the sweep cannot kill again later in the tick', () => {
+    const runner = movingHead('runner', 16, 0, 0, 32);
+    const first = { id: 'first', frozen: true, segments: [{ x: -3, y: 0 }] };
+    const later = movingHead('later', 16, 0, Math.PI, 3);
+    const dead = resolveAllSnakeCollisions([later, runner, first].map(entity => ({ entity })));
+    assert.equal(dead.size, 1);
+    assert.equal(dead.get(runner.id), first);
+});
+
 test('Grazing / Turning away: both survive', () => {
-    // Heads are close (distance 11 < 11.53), but they are moving away from each other
-    // Tails are at (0, -15) and (11, 15) respectively (distance 18.6 > 12.89, no body collision).
+    // Heads are close but moving away from each other.
     const snakeA = {
         id: 'A',
         balance: 1.0,
@@ -332,8 +409,7 @@ test('Grazing / Turning away: both survive', () => {
 });
 
 test('Parallel brushing past: moving parallel, both survive', () => {
-    // Heads are at (0, 0) and (10, 14). Distance is 17.2 > 11.53 (no head-to-head collision).
-    // Tail segments are far enough to avoid body collisions (> 14).
+    // Head and body centers stay outside the collision distance.
     const snakeA = {
         id: 'A',
         balance: 1.0,

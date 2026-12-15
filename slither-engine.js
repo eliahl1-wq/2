@@ -68,7 +68,8 @@ export const SLITHER = {
     minimapThreatRange: 1700,
     selfCollisionSkip: 4,
     // The lethal body core is slightly narrower than the rendered snake.
-    bodyCollisionScale: 0.78,
+    bodyCollisionScale: 0.75,
+    headCollisionScale: 0.81,
     // The renderer trails the authoritative server head by roughly one movement
     // step. Pull only the forward-facing edge inward so the nose visually
     // reaches a body before the server declares a hit; side collisions stay firm.
@@ -827,7 +828,40 @@ export function updateSnakeBodyFromPath(snake, spacing) {
         }
     }
 
+    alignSnakeNeck(snake, spacing);
     trimSnakePath(path, segments.length * spacing + spacing * 4);
+}
+
+// Keep about one radius behind the eyes rigid. Leave the recorded path alone
+// so the rest of the body follows the actual turn, even after rapid reversals.
+function alignSnakeNeck(snake, spacing) {
+    const { segments, angle } = snake;
+    if (!Number.isFinite(angle) || spacing <= 0) return;
+    const head = segments[0];
+    const rigidSteps = Math.max(2, Math.min(4, headRadiusForSnake(snake) * 1.1 / spacing));
+    const dx = Math.cos(angle) * spacing;
+    const dy = Math.sin(angle) * spacing;
+    for (let i = 1; i < segments.length; i++) {
+        const point = segments[i];
+        // Blend the hinge continuously as the snake grows.
+        const weight = Math.min(1, Math.max(0, 1 - (i - rigidSteps) / 2));
+        if (weight > 0) {
+            point.x += (head.x - dx * i - point.x) * weight;
+            point.y += (head.y - dy * i - point.y) * weight;
+        }
+        if (weight === 1) continue;
+        // Rejoin the curved trail without stretching the joint behind the neck.
+        const prev = segments[i - 1];
+        const vx = point.x - prev.x;
+        const vy = point.y - prev.y;
+        const gap = Math.hypot(vx, vy);
+        if (gap <= spacing * 1.00001) {
+            if (weight === 0) break;
+            continue;
+        }
+        point.x = prev.x + vx * spacing / gap;
+        point.y = prev.y + vy * spacing / gap;
+    }
 }
 
 function hueFromColor(color) {
@@ -1778,6 +1812,7 @@ function closestPointsBetweenSegments(headA, headB, bodyA, bodyB) {
     return {
         headX: headA.x + headDx * headT,
         headY: headA.y + headDy * headT,
+        bodyT,
         bodyX: bodyA.x + bodyDx * bodyT,
         bodyY: bodyA.y + bodyDy * bodyT,
     };
@@ -1845,25 +1880,27 @@ export function bodyCollisionThresholdForApproach(headRadius, bodyRadius, forwar
     return Math.max(0, base - frontInset);
 }
 
-function headHitsSnakeBody(snake, headRadius, other, otherRadius) {
-    const head = snake.segments[0];
-    const previousHead = {
-        x: snake._prevHeadX ?? head.x,
-        y: snake._prevHeadY ?? head.y,
-    };
-    const segments = other.segments || [];
-    const start = lethalBodyStart(other, otherRadius);
+// A collision with the first radius of lethal neck can be reciprocal on a
+// tight turn. A hit farther down either trail is an independent body hit.
+const NECK_HIT = 1;
+const BODY_HIT = 2;
+
+function bodyHit(attacker, blocker) {
+    const { head, previous, radius, ux, uy } = attacker;
+    const { snake: other, radius: otherRadius } = blocker;
+    if (attacker.fixed) return 0;
+    const reach = bodyCollisionThreshold(radius, otherRadius);
+    const minX = Math.min(previous.x, head.x) - reach;
+    const maxX = Math.max(previous.x, head.x) + reach;
+    const minY = Math.min(previous.y, head.y) - reach;
+    const maxY = Math.max(previous.y, head.y) + reach;
+    if (other.minX !== undefined && (maxX < other.minX || minX > other.maxX
+        || maxY < other.minY || minY > other.maxY)) return 0;
+
+    const segments = other.segments;
+    const start = blocker.bodyStart;
+    if (start > segments.length - 1) return 0;
     const first = Math.floor(start);
-    if (start > segments.length - 1) return false;
-    const headingX = Math.cos(snake.angle ?? 0);
-    const headingY = Math.sin(snake.angle ?? 0);
-    // Test actual neighboring segments; a shortcut across a tight bend can
-    // miss the visible outside of a long snake. Cull distant chords cheaply.
-    const reach = bodyCollisionThreshold(headRadius, otherRadius);
-    const minX = Math.min(previousHead.x, head.x) - reach;
-    const maxX = Math.max(previousHead.x, head.x) + reach;
-    const minY = Math.min(previousHead.y, head.y) - reach;
-    const maxY = Math.max(previousHead.y, head.y) + reach;
     for (let i = first; i < segments.length; i++) {
         const from = segments[i];
         const b = segments[Math.min(segments.length - 1, i + 1)];
@@ -1873,115 +1910,131 @@ function headHitsSnakeBody(snake, headRadius, other, otherRadius) {
         // next whole segment opened a gap that grew with segment spacing.
         const t = i === first ? start - first : 0;
         const a = t ? { x: from.x + (b.x - from.x) * t, y: from.y + (b.y - from.y) * t } : from;
-        const closest = closestPointsBetweenSegments(previousHead, head, a, b);
+        const closest = closestPointsBetweenSegments(previous, head, a, b);
         const dx = closest.bodyX - closest.headX;
         const dy = closest.bodyY - closest.headY;
         const distance = Math.hypot(dx, dy);
-        const forwardAlignment = distance > 1e-6
-            ? (headingX * dx + headingY * dy) / distance
-            : 1;
-        const threshold = bodyCollisionThresholdForApproach(
-            headRadius,
-            otherRadius,
-            forwardAlignment,
-        );
-        if (distance < threshold) return true;
+        const alignment = distance > 1e-6 ? (ux * dx + uy * dy) / distance : 1;
+        if (distance < bodyCollisionThresholdForApproach(radius, otherRadius, alignment)) {
+            const depth = (i + t + (1 - t) * closest.bodyT - start) * blocker.spacing;
+            return depth < otherRadius ? NECK_HIT : BODY_HIT;
+        }
     }
-    return false;
+    return 0;
 }
 
-function checkSnakeCollisions(snake, allSnakes) {
-    if (snake.spawnGraceUntil && Date.now() < snake.spawnGraceUntil) return null;
+function snakeCollider(snake) {
     const head = snake.segments[0];
-    const r = headRadiusForSnake(snake);
-    for (const { entity: other } of allSnakes) {
-        if (other.id === snake.id) continue;
-        if (other.spawnGraceUntil && Date.now() < other.spawnGraceUntil) continue;
+    const fixed = !!(snake.frozen || snake.isStatic);
+    const previous = fixed ? head : { x: snake._prevHeadX ?? head.x, y: snake._prevHeadY ?? head.y };
+    const dx = head.x - previous.x;
+    const dy = head.y - previous.y;
+    const speed = Math.hypot(dx, dy);
+    const angle = snake.angle ?? Math.atan2(dy, dx);
+    const radius = headRadiusForSnake(snake);
+    return {
+        snake, head, previous, fixed, radius, dx, dy, speed,
+        ux: Math.cos(angle), uy: Math.sin(angle),
+        bodyStart: lethalBodyStart(snake, radius),
+        spacing: segmentSpacingForSegmentCount(snake.segments.length),
+    };
+}
 
-        // Bounding box check to cull segment collision checks
-        const maxOtherR = headRadiusForSnake(other);
-        const pad = r + maxOtherR + 10;
-        if (other.minX !== undefined && (
-            head.x < other.minX - pad ||
-            head.x > other.maxX + pad ||
-            head.y < other.minY - pad ||
-            head.y > other.maxY + pad
-        )) {
-            continue;
-        }
+// Solve |relative position + t * relative movement| = reach. Use the
+// entry normal, not the closest point (which loses who cut across whom).
+function headContactTime(a, b) {
+    const x = b.previous.x - a.previous.x;
+    const y = b.previous.y - a.previous.y;
+    const dx = b.dx - a.dx;
+    const dy = b.dy - a.dy;
+    const reach = SLITHER.headCollisionScale * (a.radius + b.radius);
+    const gap = x * x + y * y - reach * reach;
+    if (gap < 0) return 0;
+    const approach = -(x * dx + y * dy);
+    if (approach <= 0) return null;
+    const discriminant = approach * approach - (dx * dx + dy * dy) * gap;
+    if (discriminant <= 0) return null;
+    const time = gap / (approach + Math.sqrt(discriminant));
+    return time < 1 ? time : null;
+}
 
-        if (headHitsSnakeBody(snake, r, other, maxOtherR)) return other;
+function resolveHeadContact({ a, b, time, mutualNeck }, dead) {
+    if (dead.has(a.snake.id) || dead.has(b.snake.id)) return;
+    const killA = () => dead.set(a.snake.id, b.snake);
+    const killB = () => dead.set(b.snake.id, a.snake);
+    if (a.fixed) return killB();
+    if (b.fixed) return killA();
+
+    let x = b.previous.x - a.previous.x + time * (b.dx - a.dx);
+    let y = b.previous.y - a.previous.y + time * (b.dy - a.dy);
+    if (Math.hypot(x, y) < 1e-6) {
+        x = a.ux - b.ux;
+        y = a.uy - b.uy;
     }
-    return null;
+    const distance = Math.hypot(x, y) || 1;
+    const facingA = (a.ux * x + a.uy * y) / distance;
+    const facingB = -(b.ux * x + b.uy * y) / distance;
+    const closing = a.speed || b.speed
+        ? (a.dx - b.dx) * x + (a.dy - b.dy) * y
+        : facingA + facingB;
+    // Allow parallel brushes and separation. Two real neck hits still need
+    // a verdict even if the heads have already passed one another.
+    if (!mutualNeck && (closing <= 1e-8 || Math.max(facingA, facingB) < 0.18)) return;
+
+    // Reserve double deaths for two noses aimed almost exactly at each other.
+    if (facingA > 0.994 && facingB > 0.994 && a.ux * b.ux + a.uy * b.uy < -0.995) {
+        killA();
+        killB();
+        return;
+    }
+    // The more directly aimed nose runs into the other snake's flank.
+    // Equal-angle crossings yield to the right (screen Y increases downward).
+    if (Math.abs(facingA - facingB) > 1e-6) return facingA > facingB ? killA() : killB();
+    const cross = a.ux * b.uy - a.uy * b.ux;
+    if (Math.abs(cross) > 1e-6) return cross < 0 ? killA() : killB();
+    if (Math.abs(a.speed - b.speed) > 1e-6) return a.speed > b.speed ? killA() : killB();
+    // Exactly opposite, equally fast and equally angled: neither has the
+    // cutoff. Resolve a mirrored crash now instead of letting the heads
+    // cross and killing both on the next neck check. Allow a clean skim.
+    const laneGap = Math.abs(a.ux * y - a.uy * x);
+    if (mutualNeck || laneGap < bodyCollisionThreshold(a.radius, b.radius)) {
+        killA();
+        killB();
+    }
 }
 
 export function resolveAllSnakeCollisions(allSnakes) {
-    const deadSnakes = new Map();
+    const dead = new Map();
     const now = Date.now();
+    const colliders = [];
+    const contacts = [];
+    for (const { entity } of allSnakes) {
+        if (entity.segments?.[0] && !(entity.spawnGraceUntil > now)) colliders.push(snakeCollider(entity));
+    }
 
-    for (const { entity: snake } of allSnakes) {
-        if (snake.frozen || snake.isStatic) continue;
-        if (snake.spawnGraceUntil && now < snake.spawnGraceUntil) continue;
-
-        const head = snake.segments?.[0];
-        if (!head) continue;
-
-        const r = headRadiusForSnake(snake);
-
-
-
-        for (const { entity: other } of allSnakes) {
-            if (other.id === snake.id) continue;
-            if (other.spawnGraceUntil && now < other.spawnGraceUntil) continue;
-
-            // Bounding box check to cull segment collision checks
-            const maxOtherR = headRadiusForSnake(other);
-            const previousHeadX = snake._prevHeadX ?? head.x;
-            const previousHeadY = snake._prevHeadY ?? head.y;
-            const pad = r + maxOtherR + 10;
-            if (other.minX !== undefined && (
-                Math.max(previousHeadX, head.x) < other.minX - pad ||
-                Math.min(previousHeadX, head.x) > other.maxX + pad ||
-                Math.max(previousHeadY, head.y) < other.minY - pad ||
-                Math.min(previousHeadY, head.y) > other.maxY + pad
-            )) {
+    for (let i = 0; i < colliders.length; i++) {
+        const a = colliders[i];
+        for (let j = i + 1; j < colliders.length; j++) {
+            const b = colliders[j];
+            if (a.snake.id === b.snake.id || (a.fixed && b.fixed)) continue;
+            const hitA = bodyHit(a, b);
+            const hitB = bodyHit(b, a);
+            const mutualNeck = hitA === NECK_HIT && hitB === NECK_HIT;
+            if ((hitA || hitB) && !mutualNeck) {
+                if (hitA && hitA >= hitB && !dead.has(a.snake.id)) dead.set(a.snake.id, b.snake);
+                if (hitB && hitB >= hitA && !dead.has(b.snake.id)) dead.set(b.snake.id, a.snake);
                 continue;
             }
-
-            if (headHitsSnakeBody(snake, r, other, maxOtherR)) {
-                deadSnakes.set(snake.id, other);
-                break;
-            }
+            const time = headContactTime(a, b);
+            if (time !== null || mutualNeck) contacts.push({ a, b, time: time ?? 1, mutualNeck });
         }
     }
 
-    // Resolve established-body hits first: a successful cutoff must not turn
-    // into a double death just because the two heads also touched that tick.
-    const bodyDeaths = new Set(deadSnakes.keys());
-    const heads = allSnakes.map(({ entity }) => entity).filter(snake =>
-        snake.segments?.[0] && !(snake.spawnGraceUntil > now) && !bodyDeaths.has(snake.id));
-    for (let i = 0; i < heads.length; i++) {
-        const a = heads[i];
-        const ah = a.segments[0];
-        const ar = headRadiusForSnake(a);
-        for (let j = i + 1; j < heads.length; j++) {
-            const b = heads[j];
-            const bh = b.segments[0];
-            const x = (a._prevHeadX ?? ah.x) - (b._prevHeadX ?? bh.x);
-            const y = (a._prevHeadY ?? ah.y) - (b._prevHeadY ?? bh.y);
-            const dx = ah.x - bh.x - x;
-            const dy = ah.y - bh.y - y;
-            const speedSq = dx * dx + dy * dy;
-            const t = speedSq > 0 ? Math.max(0, Math.min(1, -(x * dx + y * dy) / speedSq)) : 0;
-            const reach = 0.85 * (ar + headRadiusForSnake(b));
-            if ((x + dx * t) ** 2 + (y + dy * t) ** 2 >= reach ** 2) continue;
-            // Pure mutual contact has no size or balance tie-breaker.
-            if (!a.frozen && !a.isStatic && !deadSnakes.has(a.id)) deadSnakes.set(a.id, b);
-            if (!b.frozen && !b.isStatic && !deadSnakes.has(b.id)) deadSnakes.set(b.id, a);
-        }
-    }
-
-    return deadSnakes;
+    // Established cutoffs take priority. A head knocked out earlier this
+    // tick cannot eliminate another head later in the same sweep.
+    contacts.sort((a, b) => a.time - b.time);
+    for (const contact of contacts) resolveHeadContact(contact, dead);
+    return dead;
 }
 
 
