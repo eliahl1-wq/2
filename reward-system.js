@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { randomUUID } from 'crypto';
 
 const RewardPoolStateSchema = new mongoose.Schema({
+    creditAdminTesting: { type: Boolean, default: false },
     key: { type: String, unique: true, required: true, default: 'global' },
     pendingHouseUsd: { type: Number, default: 0 },
     totalFundedUsd: { type: Number, default: 0 },
@@ -33,9 +34,21 @@ const RewardClaimSchema = new mongoose.Schema({
     rentFallbackAmountUsd: { type: Number, default: 0 },
     solAmount: { type: Number, default: null },
     status: { type: String, enum: ['reserved', 'broadcast', 'confirmed', 'failed'], default: 'reserved', index: true },
+    payoutAsset: { type: String, enum: ['SOL', 'ARC'] },
+    conversion: {
+        mint: String, program: String, decimals: Number, owner: String, destination: String,
+        payer: String, taker: String, blockhash: String, startSlot: Number, lastValidBlockHeight: Number,
+        lamports: Number, quoted: String, minimum: String, received: String,
+        networkFee: Number, ataRent: Number, impactBps: Number, slippageBps: Number,
+        route: { type: [String], default: undefined }, verifiedSlot: Number, review: String,
+        routeFees: { type: [{ _id: false, mint: String, raw: String }], default: undefined },
+    },
     signature: { type: String, sparse: true, unique: true },
     error: { type: String, default: null },
 }, { timestamps: true });
+
+RewardClaimSchema.index({ payoutAsset: 1, status: 1, updatedAt: 1 });
+RewardClaimSchema.index({ userId: 1, createdAt: -1 });
 
 const DepositSourceSchema = new mongoose.Schema({
     signature: { type: String, required: true, index: true },
@@ -229,7 +242,15 @@ export async function resetRewardPoolAccounting() {
     return state;
 }
 
-export async function reserveRewardClaim(userId) {
+export function eligibleRewards(user) {
+    const sponsoredAmountUsd = user.sponsoredRewardsUnlocked && user.sponsoredRewardsCompleted && !user.rewardsDisabled
+        ? Math.max(0, Number(user.sponsoredRewardsBalance) || 0) : 0;
+    const permanentAmountUsdMicros = !user.rewardsDisabled
+        ? Math.max(0, Math.floor(Number(user.permanentRewardsBalanceUsdMicros) || 0)) : 0;
+    return { sponsoredAmountUsd, permanentAmountUsdMicros, amountUsd: sponsoredAmountUsd + permanentAmountUsdMicros / 1e6 };
+}
+
+export async function reserveRewardClaim(userId, { retainedOnly = false } = {}) {
     const User = mongoose.model('User');
     const claimId = new mongoose.Types.ObjectId();
     const claimKey = randomUUID();
@@ -253,15 +274,12 @@ export async function reserveRewardClaim(userId) {
     });
     if (!user) return null;
 
-    const sponsoredAmountUsd = user.sponsoredRewardsUnlocked && user.sponsoredRewardsCompleted && !user.rewardsDisabled
-        ? (Number(user.sponsoredRewardsBalance) || 0)
-        : 0;
-    const permanentAmountUsdMicros = !user.rewardsDisabled
-        ? Math.max(0, Math.floor(Number(user.permanentRewardsBalanceUsdMicros) || 0))
-        : 0;
+    const { sponsoredAmountUsd, permanentAmountUsdMicros } = retainedOnly
+        ? { sponsoredAmountUsd: 0, permanentAmountUsdMicros: 0 } : eligibleRewards(user);
     const permanentAmountUsd = permanentAmountUsdMicros / 1_000_000;
     const rentFallbackAmountUsd = Number(user.rentFallbackBalanceUsd) || 0;
     const amountUsd = sponsoredAmountUsd + permanentAmountUsd + rentFallbackAmountUsd;
+    if (!(amountUsd > 0)) return null;
 
     // Perform the update atomically, matching the expected balances to prevent race conditions
     const updatedUser = await User.findOneAndUpdate(
@@ -271,7 +289,7 @@ export async function reserveRewardClaim(userId) {
             sponsoredRewardsBalance: user.sponsoredRewardsBalance,
             // Existing accounts may predate the permanent-reward fields. Treat
             // a missing value as the schema's zero default during the first claim.
-            permanentRewardsBalanceUsdMicros: permanentAmountUsdMicros > 0
+            permanentRewardsBalanceUsdMicros: user.permanentRewardsBalanceUsdMicros > 0
                 ? user.permanentRewardsBalanceUsdMicros
                 : { $in: [0, null] },
             rentFallbackBalanceUsd: user.rentFallbackBalanceUsd,
@@ -286,7 +304,7 @@ export async function reserveRewardClaim(userId) {
                 rentFallbackBalanceUsd: 0,
             }
         },
-        { new: false }, // Return the old (pre-update) document as expected by the rest of the code
+        { returnDocument: 'before' },
     );
 
     if (!updatedUser) return null;
@@ -328,9 +346,9 @@ export async function markClaimBroadcast(claimId, { signature, solAmount }) {
 
 export async function completeRewardClaim(claimId) {
     let claim = await RewardClaim.findOneAndUpdate(
-        { _id: claimId, status: { $in: ['reserved', 'broadcast'] } },
+        { _id: claimId, payoutAsset: { $ne: 'ARC' }, status: { $in: ['reserved', 'broadcast'] } },
         { $set: { status: 'confirmed', error: null } },
-        { new: true },
+        { returnDocument: 'after' },
     );
     const newlyConfirmed = !!claim;
     if (!claim) {
@@ -353,7 +371,7 @@ export async function completeRewardClaim(claimId) {
 
 export async function failAndReleaseRewardClaim(claimId, error) {
     let claim = await RewardClaim.findOneAndUpdate(
-        { _id: claimId, status: { $in: ['reserved', 'broadcast'] } },
+        { _id: claimId, payoutAsset: { $ne: 'ARC' }, status: { $in: ['reserved', 'broadcast'] } },
         { $set: { status: 'failed', error: String(error || 'Claim failed') } },
         { new: true },
     );

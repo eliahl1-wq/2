@@ -13,7 +13,7 @@ import { applySurvivInputPayload } from '../surviv-input.js';
 import * as util from '../utils.js';
 
 if (process.env.NODE_ENV === 'production') throw new Error('Playtest must never run in production');
-const require = createRequire(new URL('../../phantom-game/package.json', import.meta.url));
+const require = createRequire(new URL('../../frontend/package.json', import.meta.url));
 const { io: clientIo } = require('socket.io-client');
 const app = express();
 app.use(cors());
@@ -135,6 +135,16 @@ const tick = setInterval(() => {
                 const dx = room.zone.cx - player.x, dy = room.zone.cy - player.y;
                 for (const cell of player.cells || []) { cell.x += dx; cell.y += dy; }
                 player.x = room.zone.cx; player.y = room.zone.cy;
+                // Give the recording test time to resize and rejoin before a bot
+                // can eat the stationary subject. Keep normal bot AI and collisions.
+                const bots = room.players.filter(candidate => candidate.isBot);
+                bots.forEach((bot, index) => {
+                    const angle = (index + .5) * 2 * Math.PI / bots.length;
+                    bot.x = room.zone.cx + Math.cos(angle) * room.zone.radius * .8;
+                    bot.y = room.zone.cy + Math.sin(angle) * room.zone.radius * .8;
+                    bot.cells[0].x = bot.x;
+                    bot.cells[0].y = bot.y;
+                });
                 room._fixtureCentered = true;
             }
         }

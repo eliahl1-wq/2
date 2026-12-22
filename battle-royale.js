@@ -910,9 +910,18 @@ function playerTotalMass(player) {
     return player.cells.reduce((s, cl) => s + cellBalance(cl), 0);
 }
 
-function runBRAgarBotAI(player, allUsers, room) {
+function runBRAgarBotAI(player, allUsers, room, eaten) {
     const head = player.cells[0];
     if (!head) return;
+    // The movement loop consumes an offset from the cell, just like mouse input.
+    const { cx, cy, radius } = room.zone;
+    const toCenterX = cx - head.x;
+    const toCenterY = cy - head.y;
+    if (Math.hypot(toCenterX, toCenterY) > radius - Math.min(90, radius * .2)) {
+        player.mouseX = toCenterX;
+        player.mouseY = toCenterY;
+        return;
+    }
     const totalMass = playerTotalMass(player);
     let threat = null;
     let prey = null;
@@ -920,7 +929,7 @@ function runBRAgarBotAI(player, allUsers, room) {
     let preyDist = 400;
 
     for (const other of allUsers) {
-        if (other.id === player.id) continue;
+        if (other.id === player.id || other.disconnected) continue;
         const oh = other.cells[0];
         if (!oh) continue;
         const d = Math.hypot(oh.x - head.x, oh.y - head.y);
@@ -935,43 +944,43 @@ function runBRAgarBotAI(player, allUsers, room) {
     }
 
     if (threat) {
-        player.mouseX = head.x + (head.x - threat.x) * 3;
-        player.mouseY = head.y + (head.y - threat.y) * 3;
+        player.mouseX = (head.x - threat.x) * 3;
+        player.mouseY = (head.y - threat.y) * 3;
     } else if (prey) {
-        player.mouseX = prey.x;
-        player.mouseY = prey.y;
-    } else if (room.food.length) {
+        player.mouseX = prey.x - head.x;
+        player.mouseY = prey.y - head.y;
+    } else {
         let nearest = null;
         let nearestD = Infinity;
         for (const f of room.food) {
-            const d = Math.hypot(f.x - head.x, f.y - head.y);
+            if (eaten.has(f)) continue;
+            const d = (f.x - head.x) ** 2 + (f.y - head.y) ** 2;
             if (d < nearestD) {
+                if (isOutsideZone(room, f.x, f.y)) continue;
                 nearestD = d;
                 nearest = f;
             }
         }
-        if (nearest) {
-            player.mouseX = nearest.x;
-            player.mouseY = nearest.y;
-        }
-    } else {
-        const { cx, cy } = room.zone;
-        player.mouseX = cx + (Math.random() - 0.5) * room.zone.radius;
-        player.mouseY = cy + (Math.random() - 0.5) * room.zone.radius;
+        player.mouseX = nearest ? nearest.x - head.x : toCenterX;
+        player.mouseY = nearest ? nearest.y - head.y : toCenterY;
     }
 }
 
-function processBRAgarMatch(room, io, deps) {
+export function processBRAgarMatch(room, io, deps) {
     const { c, calculateCellRadius } = deps;
     const startBal = c.playerStartBalance;
-    const allUsers = room.players.filter(p => !p.disconnected);
-    const userMap = new Map(allUsers.map(u => [u.id, u]));
+    const participants = room.players.filter(p => !p.disconnected);
+    const userMap = new Map(participants.map(u => [u.id, u]));
+    // The quadtree is immutable during collision checks. Claim each pellet
+    // once, then compact the food array once for the next snapshot.
+    const eaten = new Set();
 
-    rebuildBRQuadTree(room, allUsers);
+    rebuildBRQuadTree(room, participants);
 
-    allUsers.forEach(player => {
+    participants.forEach(player => {
+        if (!room.players.includes(player)) return;
         if (player.isBot) {
-            runBRAgarBotAI(player, allUsers, room);
+            runBRAgarBotAI(player, room.players, room, eaten);
         }
         for (const cell of player.cells) {
             const bal = cellBalance(cell);
@@ -995,10 +1004,10 @@ function processBRAgarMatch(room, io, deps) {
             const range = new Rectangle(cell.x, cell.y, r * 2, r * 2);
             for (const item of room.qt.query(range)) {
                 if (item.type === 'food') {
-                    if (Math.hypot(cell.x - item.data.x, cell.y - item.data.y) < r) {
+                    if (!eaten.has(item.data) && Math.hypot(cell.x - item.data.x, cell.y - item.data.y) < r) {
+                        eaten.add(item.data);
                         cell.balance = cellBalance(cell) + (item.data.balance || c.foodBlobValue);
                         cell.radius = calculateCellRadius(cell.balance, playerTotalMass(player), player.cells.length, startBal);
-                        room.food = room.food.filter(f => f.id !== item.data.id);
                     }
                 } else if (item.type === 'player' && item.socketId !== player.id) {
                     const other = userMap.get(item.socketId);
@@ -1025,6 +1034,8 @@ function processBRAgarMatch(room, io, deps) {
         }
     });
 
+    if (eaten.size) room.food = room.food.filter(food => !eaten.has(food));
+    const allUsers = room.players.filter(p => !p.disconnected);
     rebuildBRQuadTree(room, allUsers);
 
     const lb = allUsers
@@ -1038,6 +1049,12 @@ function processBRAgarMatch(room, io, deps) {
 
     const serializedUsers = new Map(allUsers.map(player => [player.id, serializeAgarPlayer(player)]));
     const snapshotNow = Date.now();
+    const zone = {
+        ...room.zone,
+        targetX: room.zone.cx,
+        targetY: room.zone.cy,
+        targetRadius: Math.max(BR.minZoneRadius, room.zone.radius * BR.shrinkFactor),
+    };
     allUsers.forEach(p => {
         if (!isGameTransportReady(io, p.id)) return;
         const schedule = getAgarSnapshotSchedule(room, p, snapshotNow);
@@ -1105,7 +1122,7 @@ function processBRAgarMatch(room, io, deps) {
             resetTime: null,
             solPrice: deps.SOL_PRICE_USD,
             battleRoyale: true,
-            zone: room.zone,
+            zone,
             prizePool: room.prizePool,
             aliveCount: allUsers.length,
             ...(schedule.minimap ? { minimap } : {}),

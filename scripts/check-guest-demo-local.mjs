@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createRequire } from 'node:module';
-const requireFrontend = createRequire(new URL('../../phantom-game/package.json', import.meta.url));
+const requireFrontend = createRequire(new URL('../../frontend/package.json', import.meta.url));
 const { io } = requireFrontend('socket.io-client');
 const api = 'http://127.0.0.1:5071';
 const origin = 'http://127.0.0.1:5176';

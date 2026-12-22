@@ -446,6 +446,18 @@ test('airdrop lifecycle lands a tough military crate without minting money', () 
     assert.equal(Number(crate.contents.money || crate.contents.dollarValue || 0), 0);
 });
 
+test('airdrop rare rolls always give a firearm with matching ammunition, even at the knife index', t => {
+    const room = { loot: [], airdrops: [{ state: 'incoming', x: 0, y: 0, landsAt: 100 }] };
+    const rolls = [.2, 0]; // military rare tier, first entry in its pool
+    t.mock.method(Math, 'random', () => rolls.shift() ?? .5);
+    updateSurvivAirdrops(room, 100, null, 300000);
+    const { weaponType, ammoType, ammoAmount } = room.loot[0].contents;
+    assert.equal(WEAPONS[weaponType].rarity, 'rare');
+    assert.ok(WEAPONS[weaponType].ammoType);
+    assert.equal(ammoType, WEAPONS[weaponType].ammoType);
+    assert.equal(ammoAmount, SURVIV_AMMO[ammoType].pickup * 3);
+});
+
 test('prison cell blocks use a purpose-built four-cell plan facing the yard', () => {
     const map = generateSurvivMap(SURVIV.worldHalf);
     const blocks = map.obstacles.filter(obstacle => (

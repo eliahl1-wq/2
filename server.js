@@ -161,6 +161,7 @@ import {
     resolveRewardSecurityAlert,
     setOwnerAccountStatus,
 } from './reward-system.js';
+import { createCreditService, claimView } from './reward-credit-service.js';
 import { validateBRWalletsOnStartup, listBRHouseWallets } from './br-wallets.js';
 import {
     Tournament,
@@ -569,6 +570,7 @@ const UserSchema = new mongoose.Schema({
     rewardClaimInProgress: { type: Boolean, default: false },
     rewardClaimReservedUsd: { type: Number, default: 0 },
     activeRewardClaimId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    rewardCreditVersion: { type: Number, default: 0 },
     tournamentRewardsBalance: { type: Number, default: 0 },
     tournamentRewardsLamports: { type: Number, default: 0 },
     tournamentRewardClaimInProgress: { type: Boolean, default: false },
@@ -4125,6 +4127,7 @@ app.get('/api/me', authenticateToken, async (req, res) => {
         userObj.personalFreePlay = await isPersonalFreePlayUser(user);
         userObj.freePlay = DEV_FREE_PLAY || userObj.personalFreePlay;
         userObj.isAdmin = isAdminUserRecord(user);
+        userObj.rewardCreditPayouts = await credits.enabled(user);
         if (await externalGames.hasAccess(String(user._id), userObj.isAdmin).catch(() => false)) {
             userObj.externalGamesAccess = true;
             if (externalGames.policy.publicDemo) userObj.externalGamesPublicDemo = true;
@@ -5648,7 +5651,7 @@ async function reconcileRewardClaims() {
 
     // Reserved claims are never auto-released: a server could have broadcast a
     // transfer and crashed before persisting its signature. Manual review is safer than double-paying.
-    const broadcast = await RewardClaim.find({ status: 'broadcast', signature: { $ne: null } }).limit(50);
+    const broadcast = await RewardClaim.find({ payoutAsset: { $ne: 'ARC' }, status: 'broadcast', signature: { $ne: null } }).limit(50);
     for (const claim of broadcast) {
         try {
             let status = null;
@@ -5704,16 +5707,32 @@ setInterval(() => reconcilePendingAccountWithdrawals().catch(err => console.erro
 setInterval(() => reconcileAffiliatePayouts().catch(err => console.error('Affiliate payout reconciliation failed:', err.message)), 30_000);
 setInterval(() => reconcileTournamentRewardClaims().catch(err => console.error('Tournament claim reconciliation failed:', err.message)), 30_000);
 
+// Bound credit RPC latency without changing cashout or tournament RPC behavior.
+const creditRpc = endpoint => new solanaWeb3.Connection(endpoint, {
+    commitment: 'confirmed', disableRetryOnRateLimit: true,
+    fetch: (url, options) => globalThis.fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(8000) }),
+});
+const credits = createCreditService({
+    User, rpc: creditRpc(SOLANA_RPC_URL),
+    fallback: creditRpc(process.env.REWARD_CREDIT_FALLBACK_RPC_URL || fallbackRpcConnection.rpcEndpoint),
+    getPrice: getSettlementSolPrice,
+    isAdmin: isAdminUserRecord, queue: rewardWalletOperations, secret: JWT_SECRET,
+    resetting: () => rewardPoolAdminResetting,
+});
+// Always reconcile in-flight payouts, including after a feature rollback.
+setInterval(() => credits.reconcile().catch(() => console.error('Reward credit verification unavailable')), 8000).unref();
+app.get('/api/user/reward-estimates', sensitiveRateLimit({ limit: 18, windowMs: 60000 }), authenticateToken, credits.estimates);
+app.get('/api/admin/reward-credits', authenticateAdmin, credits.report);
+app.post('/api/admin/reward-credits/testing', authenticateAdmin, credits.toggle);
+
 app.get('/api/user/reward-claim-status', authenticateToken, async (req, res) => {
-    const claim = await RewardClaim.findOne({ userId: req.user.id }).sort({ createdAt: -1 }).lean();
-    res.json({ claim: claim ? {
-        id: claim._id,
-        status: claim.status,
-        amountUsd: claim.amountUsd,
-        signature: claim.signature,
-        error: claim.error,
-        createdAt: claim.createdAt,
-    } : null });
+    const filter = { userId: req.user.id };
+    if (req.query.id) {
+        if (!mongoose.isObjectIdOrHexString(req.query.id)) return res.sendStatus(400);
+        filter._id = req.query.id;
+    }
+    const claim = await RewardClaim.findOne(filter).sort({ createdAt: -1 }).lean();
+    res.set('Cache-Control', 'no-store').json({ claim: claimView(claim) });
 });
 
 app.post('/api/user/claim-rewards', sensitiveRateLimit({ limit: 10, windowMs: 60_000 }), authenticateToken, async (req, res) => {
@@ -5721,7 +5740,12 @@ app.post('/api/user/claim-rewards', sensitiveRateLimit({ limit: 10, windowMs: 60
     let reserved = null;
     let broadcastSignature = null;
     try {
-        reserved = await reserveRewardClaim(req.user.id);
+        if (req.body?.preview || req.body?.source === 'credits') return await credits.claim(req, res);
+        const retainedOnly = req.body?.source === 'retained';
+        if (!retainedOnly && credits.mode !== 'off' && await credits.enabled(await User.findById(req.user.id).select('username'))) {
+            return res.status(409).json({ error: 'Open Rewards and review the Arenifi Credits estimate to claim.' });
+        }
+        reserved = await reserveRewardClaim(req.user.id, { retainedOnly });
         if (!reserved) {
             const user = await User.findById(req.user.id).lean();
             if (user?.rewardsDisabled) return res.status(403).json({ error: 'Rewards have been disabled by an administrator' });
@@ -11155,6 +11179,7 @@ app.post('/api/admin/reward-pool/sweep-surplus', sensitiveRateLimit({ limit: 5, 
 });
 
 app.post('/api/admin/reward-pool/factory-reset', sensitiveRateLimit({ limit: 3, windowMs: 60 * 60_000 }), authenticateAdmin, async (req, res) => {
+    if (credits.mode !== 'off') return res.status(409).json({ message: 'Disable credit payouts and reconcile outstanding claims first.' });
     if (req.body?.confirmation !== 'RESET REWARD POOL') {
         return res.status(400).json({ message: 'Exact confirmation phrase required.' });
     }
@@ -11182,8 +11207,11 @@ app.post('/api/admin/reward-pool/factory-reset', sensitiveRateLimit({ limit: 3, 
             return res.status(409).json({ message: 'Wait for the active owner-surplus sweep to finish first.' });
         }
         if (activeClaims > 0) {
+            if (await RewardClaim.exists({ payoutAsset: 'ARC', status: 'broadcast' })) {
+                return res.status(409).json({ message: 'Wait for pending credit payouts before resetting.' });
+            }
             await RewardClaim.updateMany(
-                { status: { $in: ['reserved', 'broadcast'] } },
+                { payoutAsset: { $ne: 'ARC' }, status: { $in: ['reserved', 'broadcast'] } },
                 { $set: { status: 'failed', error: 'Cancelled by admin factory reset' } }
             );
         }

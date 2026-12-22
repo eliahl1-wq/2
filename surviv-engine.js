@@ -369,7 +369,7 @@ function randomSpawnCoord(worldHalf) {
     return { x: Math.cos(a) * r, y: Math.sin(a) * r };
 }
 
-export function pickWeaponForTier(tier = 'common') {
+export function pickWeaponForTier(tier = 'common', { firearmsOnly = false } = {}) {
     const weights = tier === 'military' ? [15, 55, 27, 3]
         : tier === 'rare' ? [45, 48, 6.5, .5] : [93, 6, .9, .1];
     let roll = Math.random() * 100;
@@ -378,7 +378,8 @@ export function pickWeaponForTier(tier = 'common') {
         roll -= weights[index];
         if (roll < 0) { rarity = name; break; }
     }
-    const pool = WEAPON_RARITY_POOLS[rarity];
+    const weapons = WEAPON_RARITY_POOLS[rarity];
+    const pool = firearmsOnly ? weapons.filter(id => WEAPONS[id].ammoType) : weapons;
     return pool[Math.floor(Math.random() * pool.length)];
 }
 
@@ -694,13 +695,13 @@ function pickContainerType(tier = 'common', options = {}) {
 
 function randomContainerContents(containerType, tier, options = {}) {
     if (containerType === 'airdrop_crate') {
-        const weaponType = pickWeaponForTier('military');
-        const ammoType = WEAPONS[weaponType]?.ammoType || '556';
+        const weaponType = pickWeaponForTier('military', { firearmsOnly: true });
+        const ammoType = WEAPONS[weaponType].ammoType;
         return {
             rarity: 'military',
             weaponType,
             ammoType,
-            ammoAmount: (SURVIV_AMMO[ammoType]?.pickup || 30) * 3,
+            ammoAmount: SURVIV_AMMO[ammoType].pickup * 3,
             grenades: Math.random() < 0.55 ? 2 : 1,
             medkits: 2,
             vestLevel: Math.random() < 0.36 ? 3 : 2,
@@ -4344,8 +4345,15 @@ function addWildernessTrailNetwork(obstacles) {
             const x = points[i].x + dx;
             const y = points[i].y + dy;
             if (isMapPositionBlocked(obstacles, x, y, 22)) continue;
+            // Reserve the canopy margin around future meadows for any rotation.
+            const bushWidth = 34 + Math.random() * 18;
+            const bushHeight = 30 + Math.random() * 15;
+            const clearance = Math.hypot(bushWidth, bushHeight) + 110;
+            if (INTENTIONAL_OPEN_AREAS.some(area => rectsOverlap(
+                x, y, clearance, clearance, area.x, area.y, area.w, area.h,
+            ))) continue;
             const variant = trail.variant === 'forest' ? 'juniper' : trail.variant === 'boardwalk' ? 'willow' : 'berry';
-            addObstacle(obstacles, 'bush', x, y, 34 + Math.random() * 18, 30 + Math.random() * 15, {
+            addObstacle(obstacles, 'bush', x, y, bushWidth, bushHeight, {
                 collidable: false,
                 hue: variant === 'willow' ? 126 : 96 + Math.floor(Math.random() * 24),
                 rotation: Math.random() * Math.PI,
